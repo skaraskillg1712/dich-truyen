@@ -122,6 +122,17 @@ final class BrowserTabManager: ObservableObject {
         for vm in liveViewModels.values {
             vm.attach(coordinator: coordinator, settings: settings, library: library)
         }
+        syncTabForegroundStates()
+    }
+
+    func syncTabForegroundStates() {
+        let activeVM = viewModel(for: activeTabID)
+        if let coord = coordinator, let set = settings, let lib = library {
+            activeVM.attach(coordinator: coord, settings: set, library: lib)
+        }
+        for (id, vm) in liveViewModels {
+            vm.setTabForegroundActive(id == activeTabID)
+        }
     }
 
     var activeViewModel: BrowserViewModel {
@@ -170,6 +181,8 @@ final class BrowserTabManager: ObservableObject {
         tabs.append(newTab)
         if switchToNew {
             activeTabID = newTab.id
+            _ = viewModel(for: newTab.id)
+            syncTabForegroundStates()
         }
         writeSessionImmediately()
     }
@@ -187,6 +200,8 @@ final class BrowserTabManager: ObservableObject {
             tabs.append(copy)
         }
         activeTabID = copy.id
+        _ = viewModel(for: copy.id)
+        syncTabForegroundStates()
         writeSessionImmediately()
     }
 
@@ -194,6 +209,8 @@ final class BrowserTabManager: ObservableObject {
         guard tabs.contains(where: { $0.id == tabID }) else { return }
         activeTabID = tabID
         touchLRU(tabID)
+        _ = viewModel(for: tabID)
+        syncTabForegroundStates()
         writeSessionImmediately()
     }
 
@@ -216,6 +233,7 @@ final class BrowserTabManager: ObservableObject {
             activeTabID = tabs[nextIdx].id
         }
 
+        syncTabForegroundStates()
         writeSessionImmediately()
     }
 
@@ -228,6 +246,7 @@ final class BrowserTabManager: ObservableObject {
         lruTabOrder = [keepID]
         tabs = [kept]
         activeTabID = keepID
+        syncTabForegroundStates()
         writeSessionImmediately()
     }
 

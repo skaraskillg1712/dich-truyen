@@ -137,7 +137,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         contentController.add(WeakScriptMessageHandler(target: self), name: "comicTrans")
         config.userContentController = contentController
 
-        let wv = WKWebView(frame: .zero, configuration: config)
+        let wv = WKWebView(frame: UIScreen.main.bounds, configuration: config)
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -167,9 +167,39 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         guard let url = URL(string: rawURL) ?? URL(string: "https://m.baozimh.com"),
               let wv = webView else { return }
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(8.0)
-        addressText = url.absoluteString
-        currentURLString = url.absoluteString
+        let resolvedStr = url.absoluteString
+        if addressText != resolvedStr || currentURLString != resolvedStr {
+            Task { @MainActor [weak self] in
+                self?.addressText = resolvedStr
+                self?.currentURLString = resolvedStr
+            }
+        }
         wv.load(URLRequest(url: url))
+    }
+
+    /// Kích hoạt quét dịch ngay khi chuyển sang Tab này (hoặc tạm nghỉ quét ngầm khi Tab bị ẩn phía sau để nhường 100% chip dịch cho Tab mới!)
+    func setTabForegroundActive(_ isActive: Bool) {
+        if isActive {
+            syncJSConfig()
+            webView?.evaluateJavaScript(
+                "window.__ComicTrans && window.__ComicTrans.onTabActivated();",
+                completionHandler: nil
+            )
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self = self else { return }
+                self.syncJSConfig()
+                self.webView?.evaluateJavaScript(
+                    "window.__ComicTrans && window.__ComicTrans.onTabActivated();",
+                    completionHandler: nil
+                )
+            }
+        } else {
+            webView?.evaluateJavaScript(
+                "window.__ComicTrans && window.__ComicTrans.onTabDeactivated();",
+                completionHandler: nil
+            )
+        }
     }
 
     private func notifyPersist(immediate: Bool) {
@@ -930,6 +960,19 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
                     completionHandler: nil
                 )
             }
+        } else if settingsStore?.autoTranslateOnScroll ?? true {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                self?.webView?.evaluateJavaScript(
+                    "window.__ComicTrans && window.__ComicTrans.onTabActivated();",
+                    completionHandler: nil
+                )
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                self?.webView?.evaluateJavaScript(
+                    "window.__ComicTrans && window.__ComicTrans.onTabActivated();",
+                    completionHandler: nil
+                )
+            }
         }
     }
 
@@ -1177,9 +1220,10 @@ extension BrowserViewModel: WKScriptMessageHandler {
 
 struct MultiTabWebViewContainer: UIViewRepresentable {
     let activeWebView: WKWebView
+    let activeTabID: UUID
 
     func makeUIView(context: Context) -> UIView {
-        let container = UIView()
+        let container = UIView(frame: UIScreen.main.bounds)
         container.backgroundColor = .systemBackground
         embed(activeWebView, in: container)
         return container
@@ -1201,5 +1245,7 @@ struct MultiTabWebViewContainer: UIViewRepresentable {
             wv.topAnchor.constraint(equalTo: container.topAnchor),
             wv.bottomAnchor.constraint(equalTo: container.bottomAnchor)
         ])
+        container.setNeedsLayout()
+        container.layoutIfNeeded()
     }
 }

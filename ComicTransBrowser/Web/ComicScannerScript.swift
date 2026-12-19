@@ -138,6 +138,7 @@ enum ComicScannerScript {
 
       const state = {
         autoTranslate: true,
+        tabActive: true,
         overlaysVisible: true,
         adBlock: true,
         zapMode: false,
@@ -1369,6 +1370,7 @@ enum ComicScannerScript {
           attributeFilter: ["src", "srcset", "data-src", "style", "class"]
         });
         setInterval(() => {
+          if (!state.tabActive && !state.autoPilotTimer) return;
           if (state.adBlock) sweepVisualAds();
           if (state.autoTranslate && window.__ComicTrans) {
             window.__ComicTrans.translateVisibleNow();
@@ -1425,14 +1427,37 @@ enum ComicScannerScript {
           sweepVisualAds();
         },
         translateVisibleNow: function() {
+          wakeLazyImagesNearViewport();
           scanDOMForImages();
+          const viewH = Math.max(window.innerHeight || 0, screen.height || 800);
           const imgs = Array.from(document.querySelectorAll("img"));
           for (const img of imgs) {
             if (!img.complete || img.naturalWidth <= 120) continue;
             const rect = img.getBoundingClientRect();
-            if (rect.bottom >= -600 && rect.top <= window.innerHeight + 2800) {
+            if (rect.bottom >= -600 && rect.top <= viewH + 2800) {
               enqueueImage(img, false);
             }
+          }
+        },
+        onTabActivated: function() {
+          state.tabActive = true;
+          scheduleSyncAllPositions();
+          if (state.autoTranslate) {
+            this.translateVisibleNow();
+          }
+        },
+        onTabDeactivated: function() {
+          state.tabActive = false;
+          if (!state.autoPilotTimer && state.queue.length > 0) {
+            while (state.queue.length > 0) {
+              const queuedImg = state.queue.pop();
+              const rec = state.tracked.get(queuedImg);
+              if (rec && rec.status === "queued") {
+                rec.status = "idle";
+                if (rec.layerEl) rec.layerEl.innerHTML = "";
+              }
+            }
+            reportStats();
           }
         },
         retranslateAll: function() {

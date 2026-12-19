@@ -40,12 +40,22 @@ private struct ActiveTabBrowserContentView: View {
 
             liveNotificationBars
 
-            MultiTabWebViewContainer(activeWebView: viewModel.ensureWebViewCreated())
-                .edgesIgnoringSafeArea(.horizontal)
+            MultiTabWebViewContainer(
+                activeWebView: viewModel.ensureWebViewCreated(),
+                activeTabID: tabManager.activeTabID
+            )
+            .edgesIgnoringSafeArea(.horizontal)
 
             bottomComicControlDock
         }
         .onAppear {
+            tabManager.attachDependencies(
+                coordinator: translationCoordinator,
+                settings: settings,
+                library: libraryStore
+            )
+        }
+        .onChange(of: tabManager.activeTabID) { _ in
             tabManager.attachDependencies(
                 coordinator: translationCoordinator,
                 settings: settings,
