@@ -37,6 +37,11 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     @Published var isSavingChapter: Bool = false
 
     @Published var isAutoPilotRunning: Bool = false
+    @Published var isAutoPilotPaused: Bool = false
+    @Published var pausedCheckpointPercent: Int = 0
+    @Published var pausedCheckpointScrollY: Double = 0
+    @Published var pausedCheckpointURL: String = ""
+    @Published var pausedDoneCount: Int = 0
     @Published var autoPilotStatusText: String? = nil
     @Published var sessionTotalSavedPages: Int = 0
     @Published var toastMessage: String? = nil
@@ -63,6 +68,9 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     private var consecutiveStallSteps: Int = 0
     private var pendingFinishWaitRetries: Int = 0
     private var autoPilotGeneration: Int = 0
+    private var maxReachedAutoPilotScrollY: Double = 0
+    private var maxReachedAutoPilotPercent: Int = 0
+    private var pendingResumeScrollYAfterLoad: Double? = nil
 
     init(
         tabID: UUID,
@@ -226,7 +234,9 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        stopAutoPilot()
+        if isAutoPilotRunning {
+            pauseAutoPilot()
+        }
         pendingRestoreScrollY = nil
         lastKnownScrollY = 0
 
@@ -252,14 +262,18 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     }
 
     func goBack() {
-        stopAutoPilot()
+        if isAutoPilotRunning {
+            pauseAutoPilot()
+        }
         pendingRestoreScrollY = nil
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
         webView?.goBack()
     }
 
     func goForward() {
-        stopAutoPilot()
+        if isAutoPilotRunning {
+            pauseAutoPilot()
+        }
         pendingRestoreScrollY = nil
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
         webView?.goForward()
@@ -283,17 +297,13 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         syncJSConfig()
     }
 
-    // MARK: - Bật / Tắt Chế độ Rảnh Tay: Tự Cuộn & Tự Sang Trang -> Dịch -> Gom Lưu
+    // MARK: - Bật / Tạm Dừng / Tiếp Tục đúng từ mốc % cũ / Hủy Chế độ Tự Cày & Lưu
 
     func toggleAutoPilot() {
         if isAutoPilotRunning {
-            let saved = sessionTotalSavedPages
-            stopAutoPilot()
-            if saved > 0 {
-                showToast("✅ Đã dừng. Toàn bộ \(saved) trang đã dịch nằm sẵn trong Kho Offline!")
-            } else {
-                showToast("Đã dừng chế độ Tự cày & Lưu.")
-            }
+            pauseAutoPilot()
+        } else if isAutoPilotPaused {
+            resumeAutoPilot()
         } else {
             startAutoPilot()
         }
@@ -302,6 +312,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     func startAutoPilot() {
         autoPilotGeneration += 1
         isAutoPilotRunning = true
+        isAutoPilotPaused = false
         UIApplication.shared.isIdleTimerDisabled = true
 
         activeSessionChapterID = nil
@@ -310,6 +321,13 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         sessionTotalSavedPages = 0
         consecutiveStallSteps = 0
         pendingFinishWaitRetries = 0
+        maxReachedAutoPilotScrollY = lastKnownScrollY
+        maxReachedAutoPilotPercent = 0
+        pausedCheckpointPercent = 0
+        pausedCheckpointScrollY = 0
+        pausedCheckpointURL = ""
+        pausedDoneCount = 0
+        pendingResumeScrollYAfterLoad = nil
 
         overlaysVisible = true
         settingsStore?.autoTranslateOnScroll = true
@@ -317,15 +335,111 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         let modeBadge = (settingsStore?.autoPilotMode ?? .scrollSinglePage).shortBadge
         autoPilotStatusText = "\(modeBadge) • Đang bắt đầu quét & dịch 100% ảnh..."
         webView?.evaluateJavaScript(
-            "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+            "window.__ComicTrans && window.__ComicTrans.startAutoPilot(0);",
             completionHandler: nil
         )
+    }
+
+    /// Tạm dừng tại chỗ: lưu lại chính xác URL, tọa độ cuộn & % đã quét xong để người dùng làm việc riêng, khi bấm Tiếp tục sẽ chạy tiếp đúng từ mốc đó!
+    func pauseAutoPilot() {
+        guard isAutoPilotRunning else { return }
+        autoPilotGeneration += 1
+        isAutoPilotRunning = false
+        isAutoPilotPaused = true
+        autoPilotStatusText = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+
+        pausedCheckpointURL = currentURLString
+        pausedCheckpointScrollY = max(maxReachedAutoPilotScrollY, lastKnownScrollY)
+        pausedCheckpointPercent = maxReachedAutoPilotPercent
+        pausedDoneCount = max(pausedDoneCount, translatedCount)
+
+        webView?.evaluateJavaScript("window.__ComicTrans ? window.__ComicTrans.pauseAutoPilot() : null;") { [weak self] res, _ in
+            Task { @MainActor in
+                guard let self = self, self.isAutoPilotPaused else { return }
+                if let dict = res as? [String: Any] {
+                    if let sy = dict["scrollY"] as? Double {
+                        self.pausedCheckpointScrollY = max(self.pausedCheckpointScrollY, sy)
+                    } else if let syInt = dict["scrollY"] as? Int {
+                        self.pausedCheckpointScrollY = max(self.pausedCheckpointScrollY, Double(syInt))
+                    }
+                    if let pct = dict["percent"] as? Int {
+                        self.pausedCheckpointPercent = max(self.pausedCheckpointPercent, pct)
+                    }
+                    if let dc = dict["doneCount"] as? Int {
+                        self.pausedDoneCount = max(self.pausedDoneCount, dc)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tiếp tục chạy nốt phần còn lại đúng từ mốc % đã dừng (kể cả khi trong lúc tạm dừng bạn vừa kéo lên đầu trang hoặc bấm xem trang khác!)
+    func resumeAutoPilot() {
+        guard isAutoPilotPaused else {
+            startAutoPilot()
+            return
+        }
+
+        autoPilotGeneration += 1
+        isAutoPilotPaused = false
+        isAutoPilotRunning = true
+        pendingFinishWaitRetries = 0
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        overlaysVisible = true
+        settingsStore?.autoTranslateOnScroll = true
+        syncJSConfig()
+
+        let modeBadge = (settingsStore?.autoPilotMode ?? .scrollSinglePage).shortBadge
+        let resumePct = pausedCheckpointPercent
+        let resumeY = pausedCheckpointScrollY
+        maxReachedAutoPilotScrollY = resumeY
+        maxReachedAutoPilotPercent = resumePct
+        autoPilotStatusText = "\(modeBadge) • Đang tiếp tục quét từ mốc \(resumePct)%..."
+
+        let cleanCur = currentURLString.components(separatedBy: "#").first ?? currentURLString
+        let cleanPaused = pausedCheckpointURL.components(separatedBy: "#").first ?? pausedCheckpointURL
+
+        if !cleanPaused.isEmpty && cleanCur != cleanPaused, let url = URL(string: pausedCheckpointURL) {
+            // Nếu lúc tạm dừng bạn lỡ bấm sang trang khác ngay trên Tab này -> tự quay về đúng trang đang cày và nhảy tới mốc % cũ!
+            pendingResumeScrollYAfterLoad = resumeY
+            allowNextCrossDomainLoadUntil = Date().addingTimeInterval(6.0)
+            addressText = url.absoluteString
+            currentURLString = url.absoluteString
+            webView?.load(URLRequest(url: url))
+        } else {
+            webView?.evaluateJavaScript(
+                "window.__ComicTrans && window.__ComicTrans.startAutoPilot(\(Int(resumeY)));",
+                completionHandler: nil
+            )
+        }
+    }
+
+    /// Hủy hẳn phiên Tự cày & Lưu hiện tại (xóa mốc tạm dừng)
+    func cancelAutoPilot() {
+        let savedPages = sessionTotalSavedPages
+        let wasTurnPages = (settingsStore?.autoPilotMode == .turnPages)
+        stopAutoPilot()
+        if wasTurnPages && savedPages > 0 {
+            showToast("✕ Đã hủy cày tiếp. (\(savedPages) trang đã dịch xong trước đó vẫn nằm trong Kho Offline).")
+        } else {
+            showToast("✕ Đã hủy phiên Tự cày & Lưu.")
+        }
     }
 
     func stopAutoPilot() {
         autoPilotGeneration += 1
         isAutoPilotRunning = false
+        isAutoPilotPaused = false
         autoPilotStatusText = nil
+        pausedCheckpointPercent = 0
+        pausedCheckpointScrollY = 0
+        pausedCheckpointURL = ""
+        pausedDoneCount = 0
+        maxReachedAutoPilotScrollY = 0
+        maxReachedAutoPilotPercent = 0
+        pendingResumeScrollYAfterLoad = nil
         UIApplication.shared.isIdleTimerDisabled = false
 
         if let chapID = activeSessionChapterID {
@@ -589,23 +703,27 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
         switch advanceOutcome {
         case "navigating":
+            maxReachedAutoPilotScrollY = 0
+            maxReachedAutoPilotPercent = 0
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 5_500_000_000)
                 guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
                 if !self.isLoading {
                     self.webView?.evaluateJavaScript(
-                        "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                        "window.__ComicTrans && window.__ComicTrans.startAutoPilot(0);",
                         completionHandler: nil
                     )
                 }
             }
 
         case "clicked_in_page":
+            maxReachedAutoPilotScrollY = 0
+            maxReachedAutoPilotPercent = 0
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_350_000_000)
                 guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
                 self.webView?.evaluateJavaScript(
-                    "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                    "window.__ComicTrans && window.__ComicTrans.startAutoPilot(0);",
                     completionHandler: nil
                 )
             }
@@ -793,12 +911,22 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
 
         if isAutoPilotRunning {
             let gen = autoPilotGeneration
+            let resumeY = pendingResumeScrollYAfterLoad ?? 0
+            pendingResumeScrollYAfterLoad = nil
+            if resumeY <= 15 {
+                maxReachedAutoPilotScrollY = 0
+                maxReachedAutoPilotPercent = 0
+            }
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 750_000_000)
                 guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
-                self.autoPilotStatusText = "Đã lưu \(self.sessionTotalSavedPages) trang • Đang dịch trang mới..."
+                if resumeY > 15 {
+                    self.autoPilotStatusText = "Đang tiếp tục quét từ mốc \(self.pausedCheckpointPercent)%..."
+                } else {
+                    self.autoPilotStatusText = "Đã lưu \(self.sessionTotalSavedPages) trang • Đang dịch trang mới..."
+                }
                 self.webView?.evaluateJavaScript(
-                    "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                    "window.__ComicTrans && window.__ComicTrans.startAutoPilot(\(Int(resumeY)));",
                     completionHandler: nil
                 )
             }
@@ -938,6 +1066,14 @@ extension BrowserViewModel: WKScriptMessageHandler {
             let pend = (body["pendingCount"] as? Int) ?? 0
             let phase = (body["phase"] as? String) ?? "scrolling"
             let modeBadge = (settingsStore?.autoPilotMode ?? .scrollSinglePage).shortBadge
+
+            maxReachedAutoPilotPercent = max(maxReachedAutoPilotPercent, pct)
+            if let sy = body["scrollY"] as? Double {
+                maxReachedAutoPilotScrollY = max(maxReachedAutoPilotScrollY, sy)
+            } else if let syInt = body["scrollY"] as? Int {
+                maxReachedAutoPilotScrollY = max(maxReachedAutoPilotScrollY, Double(syInt))
+            }
+            pausedDoneCount = max(pausedDoneCount, done)
 
             switch phase {
             case "waiting_viewport":

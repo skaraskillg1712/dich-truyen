@@ -255,7 +255,7 @@ final class BrowserTabManager: ObservableObject {
         for candidateID in lruTabOrder {
             if liveViewModels.count <= maxLiveWebViews { break }
             if candidateID == activeTabID { continue }
-            if let vm = liveViewModels[candidateID], !vm.isAutoPilotRunning {
+            if let vm = liveViewModels[candidateID], !vm.isAutoPilotRunning && !vm.isAutoPilotPaused {
                 vm.hibernateWebView()
                 liveViewModels.removeValue(forKey: candidateID)
             }
@@ -265,7 +265,7 @@ final class BrowserTabManager: ObservableObject {
     private func hibernateBackgroundTabsOnLowMemory() {
         writeSessionImmediately()
         Task { await ImageFetcher.shared.clearCache() }
-        for (id, vm) in liveViewModels where id != activeTabID && !vm.isAutoPilotRunning {
+        for (id, vm) in liveViewModels where id != activeTabID && !vm.isAutoPilotRunning && !vm.isAutoPilotPaused {
             vm.hibernateWebView()
             liveViewModels.removeValue(forKey: id)
         }

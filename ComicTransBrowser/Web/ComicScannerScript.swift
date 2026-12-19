@@ -156,6 +156,8 @@ enum ComicScannerScript {
         syncScheduled: false,
         autoPilotTimer: null,
         autoPilotBottomTicks: 0,
+        maxAutoPilotScrollY: 0,
+        maxAutoPilotPercent: 0,
         manualFinishNotifiedForUrl: "",
         scrollSaveTimer: null,
         userTouchedSinceLoad: false,
@@ -947,8 +949,8 @@ enum ComicScannerScript {
         return (now - img.__ctLoadWaitStart) < 13000;
       }
 
-      // Kiểm toán toàn bộ ảnh truyện (hoặc từ đầu trang tới đáy màn hình hiện tại) để ĐẢM BẢO 100% ảnh đã dịch xong mới kéo tiếp / lưu!
-      function auditComicImages(limitToAboveAndViewport, allowAutoRetry) {
+      // Kiểm toán toàn bộ ảnh truyện (hoặc dải khung hình đang quét hiện tại) để ĐẢM BẢO 100% ảnh đã dịch xong mới kéo tiếp / lưu!
+      function auditComicImages(limitToActiveBand, allowAutoRetry) {
         let loadingCount = 0;
         let untranslatedCount = 0;
         let doneCount = 0;
@@ -960,7 +962,7 @@ enum ComicScannerScript {
           if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return;
 
           const r = img.getBoundingClientRect();
-          if (limitToAboveAndViewport && r.top > window.innerHeight + 150) {
+          if (limitToActiveBand && (r.bottom < -220 || r.top > window.innerHeight + 150)) {
             return;
           }
 
@@ -1024,10 +1026,21 @@ enum ComicScannerScript {
         }
       }
 
-      function startAutoPilotScroll() {
+      function startAutoPilotScroll(resumeFromScrollY) {
         stopAutoPilotScroll();
         state.autoTranslate = true;
         state.autoPilotBottomTicks = 0;
+
+        const resumeY = Number(resumeFromScrollY) || 0;
+        if (resumeY > 15) {
+          // Nhảy thẳng về đúng mốc % vừa tạm dừng (kể cả khi người dùng vừa kéo lên đầu trang xem lại!)
+          wakeLazyImagesNearViewport();
+          window.scrollTo({ top: resumeY, left: 0, behavior: "instant" });
+          state.maxAutoPilotScrollY = Math.max(state.maxAutoPilotScrollY, Math.round(resumeY));
+        } else {
+          state.maxAutoPilotScrollY = Math.max(0, Math.round(window.scrollY || 0));
+          state.maxAutoPilotPercent = 0;
+        }
         wakeLazyImagesNearViewport();
 
         state.autoPilotTimer = setInterval(() => {
@@ -1039,7 +1052,11 @@ enum ComicScannerScript {
             (document.body && document.body.scrollHeight) || 1
           );
           const maxScroll = Math.max(1, docH - window.innerHeight);
-          const percent = Math.min(100, Math.round((window.scrollY / maxScroll) * 100));
+          const curY = Math.max(0, Math.round(window.scrollY || 0));
+          const rawPercent = Math.min(100, Math.round((curY / maxScroll) * 100));
+          state.maxAutoPilotScrollY = Math.max(state.maxAutoPilotScrollY, curY);
+          state.maxAutoPilotPercent = Math.max(state.maxAutoPilotPercent, rawPercent);
+          const percent = state.maxAutoPilotPercent;
           const atBottom = (window.innerHeight + window.scrollY) >= (docH - 85);
 
           if (!atBottom) {
@@ -1049,12 +1066,13 @@ enum ComicScannerScript {
             const blockingHere = seenAudit.loadingCount + seenAudit.untranslatedCount;
 
             if (blockingHere > 0) {
-              // Khóa chặt: Phải tải & dịch XONG 100% ảnh ở vùng đã đi qua + khung hình hiện tại rồi mới được cuộn xuống tiếp!
+              // Khóa chặt: Phải tải & dịch XONG 100% ảnh ở khung hình hiện tại rồi mới được cuộn xuống tiếp!
               if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
                 window.webkit.messageHandlers.comicTrans.postMessage({
                   type: "autoPilotProgress",
                   phase: "waiting_viewport",
                   percent: percent,
+                  scrollY: state.maxAutoPilotScrollY,
                   doneCount: allAudit.doneCount,
                   totalCount: Math.max(allAudit.totalComicCount, seenAudit.totalComicCount),
                   pendingCount: blockingHere
@@ -1068,6 +1086,7 @@ enum ComicScannerScript {
                 type: "autoPilotProgress",
                 phase: "scrolling",
                 percent: percent,
+                scrollY: state.maxAutoPilotScrollY,
                 doneCount: allAudit.doneCount,
                 totalCount: allAudit.totalComicCount,
                 pendingCount: state.queue.length + state.inflightCount
@@ -1101,6 +1120,7 @@ enum ComicScannerScript {
                   type: "autoPilotProgress",
                   phase: "waiting_final",
                   percent: 100,
+                  scrollY: state.maxAutoPilotScrollY,
                   doneCount: full.doneCount,
                   totalCount: full.totalComicCount,
                   pendingCount: remaining
@@ -1116,6 +1136,7 @@ enum ComicScannerScript {
                 type: "autoPilotProgress",
                 phase: "verifying_done",
                 percent: 100,
+                scrollY: state.maxAutoPilotScrollY,
                 doneCount: full.doneCount,
                 totalCount: full.totalComicCount,
                 pendingCount: 0
@@ -1413,11 +1434,31 @@ enum ComicScannerScript {
           setTimeout(jump, 1150);
           setTimeout(jump, 2150);
         },
-        startAutoPilot: function() {
-          startAutoPilotScroll();
+        startAutoPilot: function(resumeFromScrollY) {
+          startAutoPilotScroll(resumeFromScrollY);
+        },
+        pauseAutoPilot: function() {
+          stopAutoPilotScroll();
+          const curY = Math.max(0, Math.round(window.scrollY || 0));
+          const bestY = Math.max(state.maxAutoPilotScrollY, curY);
+          const docH = Math.max(
+            document.documentElement.scrollHeight || 1,
+            (document.body && document.body.scrollHeight) || 1
+          );
+          const maxScroll = Math.max(1, docH - window.innerHeight);
+          const bestPct = Math.max(state.maxAutoPilotPercent, Math.min(100, Math.round((bestY / maxScroll) * 100)));
+          let doneCount = 0;
+          state.tracked.forEach((rec) => { if (rec.status === "done") doneCount++; });
+          return {
+            scrollY: bestY,
+            percent: bestPct,
+            doneCount: doneCount
+          };
         },
         stopAutoPilot: function() {
           stopAutoPilotScroll();
+          state.maxAutoPilotScrollY = 0;
+          state.maxAutoPilotPercent = 0;
         },
         // Tự động tìm & bấm sang Ảnh mới / Trang mới / Chương mới (hỗ trợ cả web bấm vào ảnh, nút Next, phân trang số 1-2-3, SPA!)
         advanceToNextPageOrImage: function(visitedUrls) {

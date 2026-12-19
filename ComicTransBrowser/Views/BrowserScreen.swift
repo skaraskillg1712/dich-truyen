@@ -167,7 +167,7 @@ private struct ActiveTabBrowserContentView: View {
     @ViewBuilder
     private var liveNotificationBars: some View {
         if viewModel.isAutoPilotRunning, let autoText = viewModel.autoPilotStatusText {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(0.75)
@@ -175,22 +175,91 @@ private struct ActiveTabBrowserContentView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: 4)
+
                 Button {
-                    viewModel.stopAutoPilot()
+                    viewModel.pauseAutoPilot()
                 } label: {
-                    Text("Dừng")
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.22))
-                        .foregroundColor(.white)
-                        .clipShape(Capsule())
+                    HStack(spacing: 3) {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Tạm dừng")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.orange)
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
+                }
+
+                Button {
+                    viewModel.cancelAutoPilot()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Hủy")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.red.opacity(0.9))
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color.indigo.opacity(0.94))
+            .background(Color.indigo.opacity(0.95))
+        } else if viewModel.isAutoPilotPaused {
+            HStack(spacing: 6) {
+                Image(systemName: "pause.circle.fill")
+                    .foregroundColor(.white)
+                    .font(.subheadline)
+
+                Text(pausedBannerText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    viewModel.resumeAutoPilot()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Tiếp (\(viewModel.pausedCheckpointPercent)%)")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white)
+                    .foregroundColor(.indigo)
+                    .clipShape(Capsule())
+                }
+
+                Button {
+                    viewModel.cancelAutoPilot()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Hủy")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.red.opacity(0.9))
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.95))
         } else if let dlStatus = libraryStore.downloadStatusText {
             HStack(spacing: 8) {
                 ProgressView()
@@ -408,67 +477,139 @@ private struct ActiveTabBrowserContentView: View {
                     .clipShape(Capsule())
                 }
 
-                // Nút Chọn Chế Độ 1 (Kéo dọc 1 trang) / Chế Độ 2 (Lật từng trang)
-                Menu {
-                    Picker("Chọn chế độ web truyện", selection: Binding(
-                        get: { settings.autoPilotMode },
-                        set: { newMode in
-                            settings.autoPilotMode = newMode
-                            viewModel.showToast("✅ \(newMode.title): \(newMode.subtitle)")
+                if viewModel.isAutoPilotRunning {
+                    // Đang chạy: Hiện rõ 2 nút Tạm dừng & Hủy
+                    Button {
+                        viewModel.pauseAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "pause.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Tạm dừng")
+                                .font(.system(size: 11, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
-                    )) {
-                        ForEach(AutoPilotCrawlMode.allCases) { mode in
-                            Label(mode.title, systemImage: mode.iconName)
-                                .tag(mode)
-                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .background(Color.orange)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: settings.autoPilotMode.iconName)
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text(settings.autoPilotMode.shortBadge)
-                            .font(.system(size: 11, weight: .bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(
-                        settings.autoPilotMode == .scrollSinglePage
-                            ? Color.indigo.opacity(0.15)
-                            : Color.orange.opacity(0.18)
-                    )
-                    .foregroundColor(
-                        settings.autoPilotMode == .scrollSinglePage
-                            ? .indigo
-                            : .orange
-                    )
-                    .clipShape(Capsule())
-                }
 
-                Button {
-                    viewModel.toggleAutoPilot()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: viewModel.isAutoPilotRunning ? "stop.fill" : "play.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text(
-                            viewModel.isAutoPilotRunning
-                                ? (viewModel.sessionTotalSavedPages > 0 ? "Dừng (\(viewModel.sessionTotalSavedPages))" : "Dừng")
-                                : "Cày & Lưu"
-                        )
-                        .font(.system(size: 11, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    Button {
+                        viewModel.cancelAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Hủy")
+                                .font(.system(size: 11, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.red)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
-                    .background(viewModel.isAutoPilotRunning ? Color.red : Color.indigo)
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
+                } else if viewModel.isAutoPilotPaused {
+                    // Đang tạm dừng: Hiện rõ nút Tiếp tục đúng mốc % & nút Hủy
+                    Button {
+                        viewModel.resumeAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Tiếp (\(viewModel.pausedCheckpointPercent)%)")
+                                .font(.system(size: 11, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .background(Color.indigo)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
+
+                    Button {
+                        viewModel.cancelAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Hủy")
+                                .font(.system(size: 11, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.red)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
+                } else {
+                    // Chưa chạy: Nút Chọn Chế Độ 1 / Chế Độ 2 + Nút Bắt đầu Cày & Lưu
+                    Menu {
+                        Picker("Chọn chế độ web truyện", selection: Binding(
+                            get: { settings.autoPilotMode },
+                            set: { newMode in
+                                settings.autoPilotMode = newMode
+                                viewModel.showToast("✅ \(newMode.title): \(newMode.subtitle)")
+                            }
+                        )) {
+                            ForEach(AutoPilotCrawlMode.allCases) { mode in
+                                Label(mode.title, systemImage: mode.iconName)
+                                    .tag(mode)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: settings.autoPilotMode.iconName)
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(settings.autoPilotMode.shortBadge)
+                                .font(.system(size: 11, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            settings.autoPilotMode == .scrollSinglePage
+                                ? Color.indigo.opacity(0.15)
+                                : Color.orange.opacity(0.18)
+                        )
+                        .foregroundColor(
+                            settings.autoPilotMode == .scrollSinglePage
+                                ? .indigo
+                                : .orange
+                        )
+                        .clipShape(Capsule())
+                    }
+
+                    Button {
+                        viewModel.startAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Cày & Lưu")
+                                .font(.system(size: 11, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .background(Color.indigo)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
                 }
             }
 
@@ -649,6 +790,13 @@ private struct ActiveTabBrowserContentView: View {
         .padding(.vertical, 6)
         .background(Color(.systemBackground))
         .overlay(Divider(), alignment: .top)
+    }
+
+    private var pausedBannerText: String {
+        if settings.autoPilotMode == .turnPages && viewModel.sessionTotalSavedPages > 0 {
+            return "Tạm dừng ở \(viewModel.pausedCheckpointPercent)% • Đã lưu \(viewModel.sessionTotalSavedPages) trang"
+        }
+        return "Tạm dừng ở mốc \(viewModel.pausedCheckpointPercent)% (đã dịch \(viewModel.pausedDoneCount) ảnh)"
     }
 
     private var statusButtonTitle: String {
