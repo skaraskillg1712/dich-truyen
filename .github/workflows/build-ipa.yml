@@ -1,0 +1,72 @@
+name: Build iOS IPA (Unsigned for Sideloadly / SideStore)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Select Latest Stable Xcode (16+)
+        run: |
+          BEST_XCODE=$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | grep -v -i "beta" | sort -V | tail -n 1)
+          if [ -n "$BEST_XCODE" ]; then
+            echo "Switching to $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE"
+          fi
+          xcodebuild -version
+
+      - name: Ensure XcodeGen Installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned Release App
+        run: |
+          xcodebuild clean build \
+            -project ComicTransBrowser.xcodeproj \
+            -scheme ComicTransBrowser \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA Archive
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/ComicTransBrowser.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH=$(find build -name "ComicTransBrowser.app" -type d | head -n 1)
+          fi
+
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "Error: ComicTransBrowser.app not found!"
+            exit 1
+          fi
+
+          echo "Packaging $APP_PATH into IPA..."
+          rm -rf Payload ComicTransBrowser-Unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry ComicTransBrowser-Unsigned.ipa Payload
+          ls -lh ComicTransBrowser-Unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComicTransBrowser-IPA
+          path: ComicTransBrowser-Unsigned.ipa
+          retention-days: 30

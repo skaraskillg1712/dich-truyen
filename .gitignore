@@ -1,0 +1,19 @@
+# Xcode / macOS build outputs
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+Payload/
+*.ipa
+*.dSYM.zip
+*.dSYM
+.DS_Store
+
+# Swift Package Manager
+.build/
+Packages/
+Package.resolved
+
+New Text Document.txt
+
