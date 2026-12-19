@@ -1,14 +1,148 @@
 import Foundation
 
 enum ComicScannerScript {
+
+    /// Chạy ngay từ .atDocumentStart (trước mọi script quảng cáo của trang web) để khóa chết popup, tab-under và chuyển hướng lén
+    static let earlyShieldSource: String = #"""
+    (function() {
+      if (window.__CT_EARLY_SHIELD__) return;
+      window.__CT_EARLY_SHIELD__ = true;
+
+      function isAdBlockOn() {
+        return !document.documentElement || document.documentElement.getAttribute("data-ct-adblock") !== "0";
+      }
+
+      function pingAdBlocked() {
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({ type: "adBlocked" });
+          }
+        } catch (e) {}
+      }
+
+      let lastTouchTs = 0;
+      const realSetTimeout = window.setTimeout.bind(window);
+
+      // 1. Khóa cứng window.open
+      const fakeWin = {
+        closed: false, opener: null,
+        focus: function() {}, blur: function() {}, close: function() {}, postMessage: function() {},
+        document: { write: function() {}, open: function() {}, close: function() {} },
+        location: { href: "about:blank", assign: function() {}, replace: function() {} }
+      };
+      try {
+        Object.defineProperty(window, "open", {
+          configurable: false,
+          writable: false,
+          value: function() {
+            pingAdBlocked();
+            return fakeWin;
+          }
+        });
+      } catch (e) {}
+
+      // 2. Khóa thuộc tính target="_blank" trên thẻ <a>
+      try {
+        Object.defineProperty(HTMLAnchorElement.prototype, "target", {
+          configurable: true,
+          get: function() { return isAdBlockOn() ? "" : (this.getAttribute("target") || ""); },
+          set: function(v) {
+            if (isAdBlockOn()) { this.removeAttribute("target"); return; }
+            this.setAttribute("target", v);
+          }
+        });
+      } catch (e) {}
+
+      // 3. Hủy setTimeout lén đổi location.href ngay sau khi chạm màn hình
+      try {
+        window.setTimeout = function(fn, delay) {
+          if (isAdBlockOn() && typeof fn === "function") {
+            try {
+              const code = Function.prototype.toString.call(fn).toLowerCase();
+              if (
+                code.includes("popunder") || code.includes("tabunder") ||
+                (Date.now() - lastTouchTs < 1800 && (Number(delay) || 0) < 2500 &&
+                 (code.includes("location.href") || code.includes("location.replace") || code.includes("location.assign")))
+              ) {
+                pingAdBlocked();
+                return 0;
+              }
+            } catch (e) {}
+          }
+          return realSetTimeout.apply(window, arguments);
+        };
+      } catch (e) {}
+
+      // 4. Chặn bẫy lớp phủ trong suốt đè toàn màn hình (clickjacking)
+      function isInvisibleOverlay(el) {
+        if (!el || !el.getBoundingClientRect) return false;
+        if (el.closest && el.closest("#__ct_root_layer__, #__ct_zap_banner__")) return false;
+        const sig = ((el.id || "") + " " + (el.className || "")).toLowerCase();
+        if (sig.includes("cloudflare") || sig.includes("turnstile") || sig.includes("captcha")) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < window.innerWidth * 0.55 || r.height < window.innerHeight * 0.35) return false;
+        const st = window.getComputedStyle(el);
+        if (st.position !== "fixed" && st.position !== "absolute") return false;
+        const op = parseFloat(st.opacity);
+        const bg = st.backgroundColor || "";
+        const transparent = op < 0.12 || bg === "transparent" || bg === "rgba(0, 0, 0, 0)";
+        if (transparent && !(el.querySelector && el.querySelector("img"))) return true;
+        return false;
+      }
+
+      ["touchstart", "pointerdown", "mousedown", "click"].forEach(function(evt) {
+        window.addEventListener(evt, function(ev) {
+          if (!isAdBlockOn()) return;
+          lastTouchTs = Date.now();
+          const t = ev.target;
+          if (!t) return;
+          if (isInvisibleOverlay(t)) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            try { t.remove(); } catch (e) {}
+            pingAdBlocked();
+            return;
+          }
+          const a = t.closest ? t.closest("a") : null;
+          if (a) {
+            if (isInvisibleOverlay(a)) {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+              try { a.remove(); } catch (e) {}
+              pingAdBlocked();
+              return;
+            }
+            a.removeAttribute("target");
+          } else if (evt === "click") {
+            const isUI = t.closest && t.closest('button, input, select, textarea, label, summary, [role="button"], nav, header');
+            if (!isUI && (t.tagName === "IMG" || t === document.body || t === document.documentElement)) {
+              ev.stopImmediatePropagation();
+            }
+          }
+        }, { capture: true, passive: false });
+      });
+    })();
+    """#
+
+    /// Bộ quét ảnh truyện, xóa hộp quảng cáo đè trang và vẽ khung thoại Tiếng Việt chống chồng lấp 100%
     static let source: String = #"""
     (function() {
       if (window.__ComicTrans) return;
+
+      const hostZapKey = "__ct_zap_" + (location.hostname || "default");
+      function loadZapped() {
+        try { return JSON.parse(localStorage.getItem(hostZapKey) || "[]") || []; } catch (e) { return []; }
+      }
+      function saveZapped(arr) {
+        try { localStorage.setItem(hostZapKey, JSON.stringify(arr)); } catch (e) {}
+      }
 
       const state = {
         autoTranslate: true,
         overlaysVisible: true,
         adBlock: true,
+        zapMode: false,
+        zappedTokens: loadZapped(),
         fontScale: 0.95,
         maxFontPx: 15.0,
         fontFamily: "'Chalkboard SE', 'Arial Rounded MT Bold', -apple-system, sans-serif",
@@ -19,24 +153,8 @@ enum ComicScannerScript {
         tracked: new Map(),
         byImageId: new Map(),
         rootLayer: null,
+        zapBanner: null,
         syncScheduled: false
-      };
-
-      // Khóa window.open & target="_blank" để chống tuyệt đối Tab-Under / Popup
-      window.open = function(url) {
-        if (!state.adBlock && url) {
-          location.href = url;
-          return window;
-        }
-        try {
-          if (url) {
-            const dest = new URL(url, location.href);
-            if (dest.hostname === location.hostname && dest.href.split("#")[0] !== location.href.split("#")[0]) {
-              location.href = dest.href;
-            }
-          }
-        } catch (e) {}
-        return null;
       };
 
       const AD_SNIPPETS = [
@@ -44,9 +162,30 @@ enum ComicScannerScript {
         "juicyads.", "propellerads.", "adsterra.", "hilltopads.", "tsyndicate.",
         "onclick", "magsrv.", "realsrv.", "bet88", "8xbet", "okvip", "f8bet",
         "jun88", "new88", "hi88", "mb66", "789bet", "kubet", "shbet", "go88",
-        "sunwin", "rikvip", "fb88", "w88", "188bet", "fun88", "shopee.", "shope.ee",
-        "lazada.", "itunes.apple.com", "apps.apple.com"
+        "sunwin", "rikvip", "fb88", "w88", "188bet", "fun88", "bk8", "ae888",
+        "s666", "ee88", "qh88", "mu88", "tk88", "vn88", "1xbet", "shopee.",
+        "shope.ee", "lazada.", "vt.tiktok.com", "itunes.apple.com", "apps.apple.com",
+        "bit.ly/", "t.me/"
       ];
+
+      function getRootHost(h) {
+        const p = String(h || "").toLowerCase().split(".").filter(Boolean);
+        if (p.length <= 2) return p.join(".");
+        const l2 = p.slice(-2).join(".");
+        if (/^(com|net|org|co|gov|edu)\.[a-z]{2}$/.test(l2) && p.length >= 3) return p.slice(-3).join(".");
+        return l2;
+      }
+
+      function sameSite(h1, h2) {
+        if (!h1 || !h2) return true;
+        return getRootHost(h1) === getRootHost(h2);
+      }
+
+      function isSafeChallenge(el) {
+        if (!el) return false;
+        const sig = ((el.id || "") + " " + (el.className || "") + " " + (el.src || "")).toLowerCase();
+        return sig.includes("cloudflare") || sig.includes("turnstile") || sig.includes("recaptcha") || sig.includes("hcaptcha") || sig.includes("disqus");
+      }
 
       function isAdURL(raw) {
         if (!raw) return false;
@@ -54,31 +193,113 @@ enum ComicScannerScript {
         for (const k of AD_SNIPPETS) {
           if (s.includes(k)) return true;
         }
-        return false;
+        return /\/(ads?|banner|popunder|tabunder|aff|sponsor)(\/|\?|_|-|$)/.test(s);
+      }
+
+      function hideAdNode(el) {
+        if (!el || el.classList.contains("__ct_ad_hidden__") || isSafeChallenge(el)) return;
+        if (el.id === "__ct_root_layer__" || el.id === "__ct_zap_banner__") return;
+        if (el.closest && el.closest("#__ct_root_layer__, #__ct_zap_banner__")) return;
+        el.classList.add("__ct_ad_hidden__");
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+          window.webkit.messageHandlers.comicTrans.postMessage({ type: "adBlocked" });
+        }
       }
 
       function sweepVisualAds() {
         if (!state.adBlock || !document.body) return;
         try {
-          document.querySelectorAll("a[target='_blank']").forEach((a) => a.removeAttribute("target"));
+          for (const token of state.zappedTokens) {
+            if (!token) continue;
+            if (token.startsWith("img:")) {
+              const needle = token.slice(4);
+              document.querySelectorAll("img").forEach((im) => {
+                if ((im.currentSrc || im.src || "").includes(needle)) hideAdNode(im.closest("a") || im);
+              });
+            } else {
+              try { document.querySelectorAll(token).forEach(hideAdNode); } catch (e) {}
+            }
+          }
+
+          document.querySelectorAll("a[target='_blank'], base[target]").forEach((el) => el.removeAttribute("target"));
+
+          // 1. Ẩn iframe bên thứ 3 & khung Google Ads
+          document.querySelectorAll("iframe, ins.adsbygoogle, [id^='div-gpt-ad']").forEach((ifr) => {
+            if (ifr.classList.contains("__ct_ad_hidden__") || isSafeChallenge(ifr)) return;
+            if (ifr.tagName !== "IFRAME") { hideAdNode(ifr); return; }
+            const src = ifr.getAttribute("src") || ifr.src || "";
+            if (!src || src === "about:blank" || isAdURL(src)) { hideAdNode(ifr); return; }
+            try {
+              if (!sameSite(new URL(src, location.href).hostname, location.hostname)) hideAdNode(ifr);
+            } catch (e) {}
+          });
+
+          // 2. Ẩn thẻ <a> trỏ ra web ngoài mà bọc ảnh/video quảng cáo
           document.querySelectorAll("a[href]").forEach((a) => {
-            const h = a.getAttribute("href") || "";
-            if (isAdURL(h) && a.querySelector("img, video, iframe")) {
-              a.classList.add("__ct_ad_hidden__");
+            if (a.classList.contains("__ct_ad_hidden__")) return;
+            const h = a.getAttribute("href") || a.href || "";
+            if (!h || h.startsWith("#") || h.startsWith("javascript:")) return;
+            let ext = false;
+            try { ext = !sameSite(new URL(h, location.href).hostname, location.hostname); } catch (e) {}
+            if ((ext || isAdURL(h)) && a.querySelector("img, video, picture, canvas, iframe")) {
+              hideAdNode(a);
             }
           });
+
+          // 3. Ẩn dải banner .GIF nhấp nháy & video quảng cáo tự chạy
           document.querySelectorAll("img").forEach((im) => {
+            if (im.classList.contains("__ct_ad_hidden__")) return;
             const s = (im.currentSrc || im.src || "").toLowerCase();
             const r = im.getBoundingClientRect();
             const w = r.width || im.naturalWidth || 0;
             const h = r.height || im.naturalHeight || 0;
-            if (isAdURL(s) || (s.includes(".gif") && w >= 200 && h >= 25 && h <= 265 && w >= h * 1.9)) {
-              (im.closest("a") || im).classList.add("__ct_ad_hidden__");
+            if (isAdURL(s) || ((s.includes(".gif") || s.startsWith("data:image/gif")) && w >= 200 && h >= 25 && h <= 265 && w >= h * 1.9)) {
+              hideAdNode(im.closest("a") || im);
             }
           });
+
           document.querySelectorAll("video").forEach((v) => {
-            if ((v.autoplay || v.loop || v.muted) && v.getBoundingClientRect().height < 320) {
-              (v.closest("a") || v).classList.add("__ct_ad_hidden__");
+            if (!v.classList.contains("__ct_ad_hidden__") && (v.autoplay || v.loop || v.muted) && v.getBoundingClientRect().height < 320) {
+              hideAdNode(v.closest("a") || v);
+            }
+          });
+
+          // 4. Ẩn hộp Popup Modal đè giữa màn hình & thanh quảng cáo ghim đáy/đỉnh (position: fixed / sticky)
+          document.querySelectorAll("div, aside, section").forEach((el) => {
+            if (el.classList.contains("__ct_ad_hidden__") || isSafeChallenge(el)) return;
+            if (el.id === "__ct_root_layer__" || el.id === "__ct_zap_banner__") return;
+            if (el.closest && el.closest("#__ct_root_layer__, #__ct_zap_banner__, nav, header")) return;
+            const st = window.getComputedStyle(el);
+            if (st.position !== "fixed" && st.position !== "sticky") return;
+
+            // Bảo vệ khung chứa nhiều ảnh truyện thật
+            const tallImgs = Array.from(el.querySelectorAll("img")).filter((i) => i.getBoundingClientRect().height > 320);
+            if (tallImgs.length >= 2) return;
+
+            const r = el.getBoundingClientRect();
+            const z = parseInt(st.zIndex, 10) || 0;
+            const hasAdContent = Array.from(el.querySelectorAll("a[href], img, video, iframe")).some((node) => {
+              if (node.tagName === "IFRAME" || node.tagName === "VIDEO") return true;
+              if (node.tagName === "IMG") {
+                const s = (node.currentSrc || node.src || "").toLowerCase();
+                return s.includes(".gif") || isAdURL(s);
+              }
+              if (node.tagName === "A") {
+                const h = node.getAttribute("href") || node.href || "";
+                if (isAdURL(h)) return true;
+                try { return !sameSite(new URL(h, location.href).hostname, location.hostname); } catch (e) { return false; }
+              }
+              return false;
+            });
+
+            if (hasAdContent && (r.height < 380 || z >= 50)) {
+              hideAdNode(el);
+              if (document.body && window.getComputedStyle(document.body).overflow === "hidden") {
+                document.body.style.setProperty("overflow", "auto", "important");
+              }
+              if (document.documentElement && window.getComputedStyle(document.documentElement).overflow === "hidden") {
+                document.documentElement.style.setProperty("overflow", "auto", "important");
+              }
             }
           });
         } catch (e) {}
@@ -96,6 +317,21 @@ enum ComicScannerScript {
               overflow: hidden !important;
               pointer-events: none !important;
             }
+            #__ct_zap_banner__ {
+              position: fixed !important;
+              top: 10px !important;
+              left: 50% !important;
+              transform: translateX(-50%) !important;
+              background: #dc2626 !important;
+              color: #fff !important;
+              font: 700 12.5px/1.3 -apple-system, sans-serif !important;
+              padding: 8px 15px !important;
+              border-radius: 999px !important;
+              box-shadow: 0 4px 16px rgba(0,0,0,0.35) !important;
+              z-index: 2147483647 !important;
+              display: none;
+            }
+            #__ct_zap_banner__.show { display: block !important; }
             #__ct_root_layer__ {
               position: absolute !important;
               top: 0 !important;
@@ -109,31 +345,31 @@ enum ComicScannerScript {
             .__ct_img_layer__ {
               position: absolute !important;
               pointer-events: none !important;
-              overflow: visible !important;
+              overflow: hidden !important;
               transition: opacity 0.14s ease !important;
             }
             .__ct_img_layer__.ct-hidden {
               opacity: 0 !important;
               pointer-events: none !important;
             }
+            /* KHÓA CHẶT KHUNG Ô THOẠI: overflow: hidden + tách biên tuyệt đối -> KHÔNG BAO GIỜ ĐÈ CHỒNG LÊN Ô KHÁC! */
             .__ct_bubble__ {
               position: absolute !important;
-              transform: translate(-50%, -50%) !important;
               box-sizing: border-box !important;
               display: flex !important;
               align-items: center !important;
               justify-content: center !important;
               text-align: center !important;
               font-weight: 700 !important;
-              line-height: 1.15 !important;
-              padding: 2px 4px !important;
-              border-radius: 7px !important;
-              box-shadow: 0 1px 3px rgba(0,0,0,0.18) !important;
+              line-height: 1.10 !important;
+              padding: 1px 2.5px !important;
+              border-radius: 5px !important;
+              box-shadow: 0 0.5px 2px rgba(0,0,0,0.14) !important;
               pointer-events: auto !important;
               cursor: pointer !important;
               user-select: none !important;
               -webkit-user-select: none !important;
-              overflow: visible !important;
+              overflow: hidden !important;
               word-break: break-word !important;
               overflow-wrap: anywhere !important;
               transition: opacity 0.15s ease !important;
@@ -145,7 +381,7 @@ enum ComicScannerScript {
               display: block !important;
               width: 100% !important;
               text-align: center !important;
-              line-height: 1.15 !important;
+              line-height: 1.10 !important;
               word-break: break-word !important;
               overflow-wrap: anywhere !important;
             }
@@ -167,6 +403,24 @@ enum ComicScannerScript {
         }
 
         document.documentElement.classList.toggle("__ct_adblock_on__", state.adBlock);
+        document.documentElement.setAttribute("data-ct-adblock", state.adBlock ? "1" : "0");
+
+        if (!state.zapBanner || !document.documentElement.contains(state.zapBanner)) {
+          const zb = document.createElement("div");
+          zb.id = "__ct_zap_banner__";
+          zb.textContent = "🎯 Chạm vào banner quảng cáo để ẩn vĩnh viễn (Chạm vào đây để thoát)";
+          zb.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.zapMode = false;
+            zb.classList.remove("show");
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+              window.webkit.messageHandlers.comicTrans.postMessage({ type: "zapExited" });
+            }
+          });
+          document.documentElement.appendChild(zb);
+          state.zapBanner = zb;
+        }
+        state.zapBanner.classList.toggle("show", state.zapMode);
 
         if (!state.rootLayer || !document.documentElement.contains(state.rootLayer)) {
           const root = document.createElement("div");
@@ -176,25 +430,41 @@ enum ComicScannerScript {
         }
       }
 
+      // Chế độ chạm tay ẩn quảng cáo thủ công
+      window.addEventListener("click", (ev) => {
+        if (!state.zapMode) return;
+        if (ev.target && ev.target.closest && ev.target.closest("#__ct_zap_banner__")) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        const target = ev.target;
+        const container = (target.closest && target.closest("a, iframe")) || target;
+        hideAdNode(container);
+        let token = "";
+        if (target.tagName === "IMG") {
+          try {
+            const u = new URL(target.currentSrc || target.src, location.href);
+            const segs = u.pathname.split("/").filter(Boolean);
+            if (segs.length > 0) token = "img:" + segs.slice(-2).join("/");
+          } catch (e) {}
+        }
+        if (!token && container.id) token = "#" + CSS.escape(container.id);
+        if (token && !state.zappedTokens.includes(token)) {
+          state.zappedTokens.push(token);
+          saveZapped(state.zappedTokens);
+        }
+      }, true);
+
       function resolveImageURL(img) {
         const candidates = [
-          img.currentSrc,
-          img.src,
-          img.getAttribute("data-src"),
-          img.getAttribute("data-original"),
-          img.getAttribute("data-lazy-src"),
-          img.getAttribute("data-echo"),
-          img.getAttribute("data-url")
+          img.currentSrc, img.src,
+          img.getAttribute("data-src"), img.getAttribute("data-original"),
+          img.getAttribute("data-lazy-src"), img.getAttribute("data-echo"), img.getAttribute("data-url")
         ];
         for (const raw of candidates) {
           if (raw && typeof raw === "string") {
             const t = raw.trim();
             if (t && !t.startsWith("about:") && !t.includes("1x1") && !t.includes("blank.gif") && !t.includes("spacer.")) {
-              try {
-                return new URL(t, location.href).href;
-              } catch (e) {
-                return t;
-              }
+              try { return new URL(t, location.href).href; } catch (e) { return t; }
             }
           }
         }
@@ -208,17 +478,20 @@ enum ComicScannerScript {
         if (!src || src.endsWith(".svg")) return false;
         if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return false;
 
+        const parentA = img.closest("a[href]");
+        if (parentA) {
+          const h = parentA.getAttribute("href") || parentA.href || "";
+          if (isAdURL(h)) return false;
+          try { if (!sameSite(new URL(h, location.href).hostname, location.hostname)) return false; } catch (e) {}
+        }
+
         const rect = img.getBoundingClientRect();
         const nw = img.naturalWidth || 0;
         const nh = img.naturalHeight || 0;
 
-        if (rect.width > rect.height * 2.1 && rect.height < 260) {
-          return false;
-        }
+        if (rect.width > rect.height * 2.1 && rect.height < 260) return false;
         if (rect.width < 200 || rect.height < 200) {
-          if (!(nw >= 420 && nh >= 420 && rect.width >= 170)) {
-            return false;
-          }
+          if (!(nw >= 420 && nh >= 420 && rect.width >= 170)) return false;
         }
         return true;
       }
@@ -261,59 +534,121 @@ enum ComicScannerScript {
           state.tracked.forEach((rec, img) => {
             if (rec.layerEl) {
               positionLayer(img, rec);
-              fitAllBubblesInLayer(rec.layerEl);
+              layoutAndFitBubblesInLayer(rec.layerEl);
             }
           });
         });
       }
 
-      // Binary search co chữ vừa khít ô thoại & tự nới nhẹ nếu ô gốc quá bé để không bao giờ mất chữ
-      function fitBubbleFont(bubbleEl) {
-        const span = bubbleEl.querySelector(".__ct_bubble_txt__");
-        if (!span) return;
-        const layer = bubbleEl.parentElement;
-        if (!layer) return;
+      // =========================================================================
+      // THUẬT TOÁN TÁCH BIÊN CHỐNG CHỒNG LẤP TUYỆT ĐỐI & CO CHỮ NHỊ PHÂN (5px..maxPx)
+      // Không bao giờ cho phép 2 ô thoại đè lên nhau làm mất chữ!
+      // =========================================================================
+      function layoutAndFitBubblesInLayer(layerEl) {
+        const lw = layerEl.clientWidth;
+        const lh = layerEl.clientHeight;
+        if (lw <= 20 || lh <= 20) return;
 
-        const layerW = layer.clientWidth || 1;
-        const layerH = layer.clientHeight || 1;
-        const normW = Number(bubbleEl.dataset.nw) || 0.1;
-        const normH = Number(bubbleEl.dataset.nh) || 0.05;
+        const nodes = Array.from(layerEl.querySelectorAll(".__ct_bubble__"));
+        if (!nodes.length) return;
 
-        const targetW = Math.max(26, normW * layerW);
-        const targetH = Math.max(18, normH * layerH);
+        // 1. Tính tọa độ pixel mục tiêu của từng ô thoại
+        const boxes = nodes.map((el) => {
+          const nx = Number(el.dataset.nx) || 0;
+          const ny = Number(el.dataset.ny) || 0;
+          const nw = Number(el.dataset.nw) || 0.1;
+          const nh = Number(el.dataset.nh) || 0.05;
+          let x1 = nx * lw;
+          let y1 = ny * lh;
+          let x2 = (nx + nw) * lw;
+          let y2 = (ny + nh) * lh;
+          // Đảm bảo kích thước tối thiểu vừa phải nhưng không phình lấn sang ô bên cạnh
+          if (x2 - x1 < 22) {
+            const mid = (x1 + x2) * 0.5;
+            x1 = Math.max(0, mid - 11);
+            x2 = Math.min(lw, mid + 11);
+          }
+          if (y2 - y1 < 15) {
+            const mid = (y1 + y2) * 0.5;
+            y1 = Math.max(0, mid - 7.5);
+            y2 = Math.min(lh, mid + 7.5);
+          }
+          return { el, x1, y1, x2, y2 };
+        });
 
-        bubbleEl.style.fontFamily = state.fontFamily;
-        bubbleEl.style.width = targetW.toFixed(1) + "px";
-        bubbleEl.style.minHeight = targetH.toFixed(1) + "px";
-        bubbleEl.style.height = targetH.toFixed(1) + "px";
-
-        const availW = Math.max(16, targetW - 6);
-        const availH = Math.max(12, targetH - 4);
-        const minPx = Math.max(6.5, 7.5 * Math.min(1.0, state.fontScale));
-        const maxPx = Math.max(minPx + 1, state.maxFontPx * state.fontScale);
-
-        let lo = minPx, hi = maxPx, best = minPx;
-        for (let step = 0; step < 8; step++) {
-          const mid = (lo + hi) / 2;
-          span.style.fontSize = mid.toFixed(2) + "px";
-          if (span.scrollWidth <= availW + 1 && span.offsetHeight <= availH + 1) {
-            best = mid;
-            lo = mid;
-          } else {
-            hi = mid;
+        // 2. Hậu kiểm chống va chạm pixel trên màn hình hiển thị (cách nhau tối thiểu 2px)
+        const minGap = 1.0;
+        for (let pass = 0; pass < 2; pass++) {
+          for (let i = 0; i < boxes.length; i++) {
+            for (let j = i + 1; j < boxes.length; j++) {
+              const a = boxes[i];
+              const b = boxes[j];
+              const ix = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+              const iy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+              if (ix > -minGap && iy > -minGap) {
+                const dy = Math.abs((a.y1 + a.y2) * 0.5 - (b.y1 + b.y2) * 0.5);
+                const dx = Math.abs((a.x1 + a.x2) * 0.5 - (b.x1 + b.x2) * 0.5);
+                if (dy >= dx * 0.4) {
+                  const midY = (Math.max(a.y1, b.y1) + Math.min(a.y2, b.y2)) * 0.5;
+                  if ((a.y1 + a.y2) <= (b.y1 + b.y2)) {
+                    a.y2 = Math.max(a.y1 + 12, midY - minGap);
+                    b.y1 = Math.min(b.y2 - 12, midY + minGap);
+                  } else {
+                    b.y2 = Math.max(b.y1 + 12, midY - minGap);
+                    a.y1 = Math.min(a.y2 - 12, midY + minGap);
+                  }
+                } else {
+                  const midX = (Math.max(a.x1, b.x1) + Math.min(a.x2, b.x2)) * 0.5;
+                  if ((a.x1 + a.x2) <= (b.x1 + b.x2)) {
+                    a.x2 = Math.max(a.x1 + 14, midX - minGap);
+                    b.x1 = Math.min(b.x2 - 14, midX + minGap);
+                  } else {
+                    b.x2 = Math.max(b.x1 + 14, midX - minGap);
+                    a.x1 = Math.min(a.x2 - 14, midX + minGap);
+                  }
+                }
+              }
+            }
           }
         }
-        span.style.fontSize = best.toFixed(2) + "px";
 
-        if (span.offsetHeight > availH + 2 || span.scrollWidth > availW + 2) {
-          const widenedW = Math.min(layerW * 0.92, Math.max(targetW, Math.min(targetW * 1.45, targetW + 44)));
-          bubbleEl.style.width = widenedW.toFixed(1) + "px";
-          bubbleEl.style.height = "auto";
+        // 3. Áp dụng kích thước cố định không chồng lấp & Binary Search cỡ chữ vừa khít 100% bên trong ô
+        const minPx = 5.2;
+        const maxPx = Math.max(8.0, state.maxFontPx * state.fontScale);
+
+        for (const b of boxes) {
+          const el = b.el;
+          const span = el.querySelector(".__ct_bubble_txt__");
+          if (!span) continue;
+
+          const boxW = Math.max(16, b.x2 - b.x1);
+          const boxH = Math.max(12, b.y2 - b.y1);
+
+          el.style.fontFamily = state.fontFamily;
+          el.style.left = b.x1.toFixed(1) + "px";
+          el.style.top = b.y1.toFixed(1) + "px";
+          el.style.width = boxW.toFixed(1) + "px";
+          el.style.height = boxH.toFixed(1) + "px";
+
+          const availW = Math.max(10, boxW - 4);
+          const availH = Math.max(9, boxH - 2);
+
+          let lo = minPx;
+          let hi = maxPx;
+          let best = minPx;
+
+          for (let step = 0; step < 9; step++) {
+            const mid = (lo + hi) * 0.5;
+            span.style.fontSize = mid.toFixed(2) + "px";
+            if (span.scrollWidth <= availW + 0.8 && span.offsetHeight <= availH + 0.8) {
+              best = mid;
+              lo = mid;
+            } else {
+              hi = mid;
+            }
+          }
+          span.style.fontSize = best.toFixed(2) + "px";
         }
-      }
-
-      function fitAllBubblesInLayer(layerEl) {
-        layerEl.querySelectorAll(".__ct_bubble__").forEach(fitBubbleFont);
       }
 
       async function tryExtractDataURL(img) {
@@ -471,15 +806,13 @@ enum ComicScannerScript {
         const frag = document.createDocumentFragment();
         for (const b of rec.bubbles) {
           if (!b.translatedText) continue;
-          const cx = (b.normX + b.normW * 0.5) * 100;
-          const cy = (b.normY + b.normH * 0.5) * 100;
 
           const el = document.createElement("div");
           el.className = "__ct_bubble__";
+          el.dataset.nx = String(b.normX);
+          el.dataset.ny = String(b.normY);
           el.dataset.nw = String(b.normW);
           el.dataset.nh = String(b.normH);
-          el.style.left = cx.toFixed(3) + "%";
-          el.style.top = cy.toFixed(3) + "%";
           el.style.backgroundColor = b.backgroundHex || "#FFFFFF";
           el.style.color = b.textHex || "#111111";
           el.title = b.originalText || "";
@@ -500,7 +833,7 @@ enum ComicScannerScript {
 
         rec.layerEl.appendChild(frag);
         positionLayer(img, rec);
-        fitAllBubblesInLayer(rec.layerEl);
+        layoutAndFitBubblesInLayer(rec.layerEl);
         reportStats();
         pumpQueue();
       }
@@ -586,6 +919,9 @@ enum ComicScannerScript {
           attributes: true,
           attributeFilter: ["src", "srcset", "data-src", "style", "class"]
         });
+        setInterval(() => {
+          if (state.adBlock) sweepVisualAds();
+        }, 1600);
       }
 
       if (document.readyState === "loading") {
@@ -612,7 +948,12 @@ enum ComicScannerScript {
           if (typeof cfg.adBlock === "boolean") {
             state.adBlock = cfg.adBlock;
             document.documentElement.classList.toggle("__ct_adblock_on__", state.adBlock);
+            document.documentElement.setAttribute("data-ct-adblock", state.adBlock ? "1" : "0");
             if (state.adBlock) sweepVisualAds();
+          }
+          if (typeof cfg.zapMode === "boolean") {
+            state.zapMode = cfg.zapMode;
+            if (state.zapBanner) state.zapBanner.classList.toggle("show", state.zapMode);
           }
           if (typeof cfg.fontScale === "number" && cfg.fontScale > 0.35) {
             state.fontScale = cfg.fontScale;
@@ -624,6 +965,12 @@ enum ComicScannerScript {
             state.fontFamily = cfg.fontFamily;
           }
           scheduleSyncAllPositions();
+        },
+        clearZappedAds: function() {
+          state.zappedTokens = [];
+          saveZapped([]);
+          document.querySelectorAll(".__ct_ad_hidden__").forEach((el) => el.classList.remove("__ct_ad_hidden__"));
+          sweepVisualAds();
         },
         translateVisibleNow: function() {
           scanDOMForImages();

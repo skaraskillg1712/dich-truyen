@@ -27,6 +27,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @Published var overlaysVisible: Bool = true
     @Published var translatedCount: Int = 0
     @Published var pendingCount: Int = 0
+    @Published var blockedAdsCount: Int = 0
+    @Published var zapAdMode: Bool = false
     @Published var lastEngineLabel: String = "Offline"
     @Published var isSavingChapter: Bool = false
 
@@ -36,6 +38,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
 
     private var kvoObservations: [NSKeyValueObservation] = []
     private var hasLoadedInitialPage = false
+    /// Đánh dấu lần chuyển trang do chính người dùng gõ thanh địa chỉ hoặc chọn Dấu trang
+    private var allowNextCrossDomainLoadUntil: Date = .distantPast
 
     func attach(coordinator: TranslationCoordinator, settings: AppSettingsStore) {
         self.translationCoordinator = coordinator
@@ -51,14 +55,22 @@ final class BrowserViewModel: NSObject, ObservableObject {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let contentController = WKUserContentController()
-        let userScript = WKUserScript(
+        // Chạy khiên khóa popup & quảng cáo ngay từ .atDocumentStart (trước mọi script quảng cáo của trang)
+        let earlyShieldScript = WKUserScript(
+            source: ComicScannerScript.earlyShieldSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        let scannerScript = WKUserScript(
             source: ComicScannerScript.source,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         )
-        contentController.addUserScript(userScript)
+        contentController.addUserScript(earlyShieldScript)
+        contentController.addUserScript(scannerScript)
         contentController.add(WeakScriptMessageHandler(target: self), name: "comicTrans")
         config.userContentController = contentController
 
@@ -136,20 +148,36 @@ final class BrowserViewModel: NSObject, ObservableObject {
 
         guard let url = targetURL else { return }
         let wv = ensureWebViewCreated()
+        allowNextCrossDomainLoadUntil = Date().addingTimeInterval(6.0)
         addressText = url.absoluteString
         wv.load(URLRequest(url: url))
     }
 
-    func goBack() { webView?.goBack() }
-    func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
+    func goBack() {
+        allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
+        webView?.goBack()
+    }
+
+    func goForward() {
+        allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
+        webView?.goForward()
+    }
+
+    func reload() {
+        webView?.reload()
+    }
 
     func refreshAdBlocker(enabled: Bool) {
         guard let controller = webView?.configuration.userContentController else { return }
         Task {
             await AdBlockRules.apply(to: controller, enabled: enabled)
-            webView?.reload()
+            syncJSConfig()
         }
+    }
+
+    func toggleZapAdMode() {
+        zapAdMode.toggle()
+        syncJSConfig()
     }
 
     func syncJSConfig() {
@@ -166,6 +194,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
           autoTranslate: \(autoOn ? "true" : "false"),
           overlaysVisible: \(overlaysVisible ? "true" : "false"),
           adBlock: \(adBlockOn ? "true" : "false"),
+          zapMode: \(zapAdMode ? "true" : "false"),
           fontScale: \(String(format: "%.2f", scale)),
           maxFontPx: \(String(format: "%.1f", maxPx)),
           fontFamily: "\(fontCSS)"
@@ -191,10 +220,18 @@ final class BrowserViewModel: NSObject, ObservableObject {
     }
 
     func retranslateEntirePage() {
+        translationCoordinator?.clearCaches()
         overlaysVisible = true
         syncJSConfig()
         webView?.evaluateJavaScript(
             "window.__ComicTrans && window.__ComicTrans.retranslateAll();",
+            completionHandler: nil
+        )
+    }
+
+    func clearZappedAdsOnCurrentSite() {
+        webView?.evaluateJavaScript(
+            "window.__ComicTrans && window.__ComicTrans.clearZappedAds();",
             completionHandler: nil
         )
     }
@@ -216,20 +253,37 @@ final class BrowserViewModel: NSObject, ObservableObject {
         let pageURL = (dict["pageUrl"] as? String) ?? currentURLString
         return (title, pageURL, images)
     }
+
+    // MARK: - So sánh tên miền gốc (Root Domain) để khóa chặt không cho trang truyện tự nhảy sang web quảng cáo khác
+
+    fileprivate static func rootDomain(of host: String) -> String {
+        let parts = host.lowercased().split(separator: ".").map(String.init)
+        guard parts.count > 2 else { return parts.joined(separator: ".") }
+        let secondLast = parts[parts.count - 2]
+        let multiPartTLDs: Set<String> = ["com", "net", "org", "co", "gov", "edu"]
+        if multiPartTLDs.contains(secondLast) && parts.last?.count == 2 && parts.count >= 3 {
+            return parts.suffix(3).joined(separator: ".")
+        }
+        return parts.suffix(2).joined(separator: ".")
+    }
+
+    fileprivate static func isSearchEngineHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        return h.contains("google.") || h.contains("bing.com") || h.contains("duckduckgo.com") || h.contains("yahoo.com")
+    }
+
+    fileprivate static func isSafeVerificationHost(_ urlString: String) -> Bool {
+        let s = urlString.lowercased()
+        return s.contains("challenges.cloudflare.com") ||
+               s.contains("turnstile") ||
+               s.contains("recaptcha") ||
+               s.contains("hcaptcha")
+    }
 }
 
-// MARK: - WKNavigationDelegate & WKUIDelegate (Khóa cứng Tab-Under & Redirect quảng cáo từ nhân WebKit)
+// MARK: - WKNavigationDelegate & WKUIDelegate (Khóa tên miền gốc chống mất trang đang đọc 100%)
 
 extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
-    private static let blockedRedirectHosts: [String] = [
-        "doubleclick.", "googlesyndication.", "googleadservices.", "popads.", "popcash.",
-        "exoclick.", "juicyads.", "trafficjunky.", "propellerads.", "adsterra.",
-        "hilltopads.", "tsyndicate.", "onclick", "magsrv.", "realsrv.", "clksite.",
-        "acscdn.", "bet88", "8xbet", "okvip", "f8bet", "jun88", "new88", "hi88",
-        "mb66", "789bet", "kubet", "shbet", "go88", "sunwin", "rikvip", "fb88",
-        "w88", "188bet", "fun88", "shopee.", "shope.ee", "lazada.", "vt.tiktok.com",
-        "itunes.apple.com", "apps.apple.com"
-    ]
 
     func webView(
         _ webView: WKWebView,
@@ -242,26 +296,74 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         }
 
         let scheme = (url.scheme ?? "").lowercased()
-        let adBlockOn = settingsStore?.adBlockEnabled ?? true
-
-        // Chặn tuyệt đối mọi deep-link tự bật App ngoài (Shopee, Lazada, App Store...)
+        // Chặn mọi custom URL scheme tự gọi mở App khác (Shopee, Lazada, App Store...)
         if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+            blockedAdsCount += 1
             decisionHandler(.cancel)
             return
         }
 
-        if adBlockOn {
-            let fullLower = url.absoluteString.lowercased()
-            let currentHost = webView.url?.host?.lowercased() ?? ""
-            let targetHost = url.host?.lowercased() ?? ""
+        let adBlockOn = settingsStore?.adBlockEnabled ?? true
+        guard adBlockOn else {
+            decisionHandler(.allow)
+            return
+        }
 
-            // Nếu đang ở trên trang truyện mà trang web tự redirect sang domain quảng cáo/nhà cái/shopee -> HỦY NGAY!
-            if !currentHost.isEmpty && targetHost != currentHost && !targetHost.hasSuffix("." + currentHost) {
-                if Self.blockedRedirectHosts.contains(where: { fullLower.contains($0) }) {
-                    decisionHandler(.cancel)
-                    return
-                }
+        let fullURL = url.absoluteString.lowercased()
+        if Self.isSafeVerificationHost(fullURL) {
+            decisionHandler(.allow)
+            return
+        }
+
+        let currentHost = webView.url?.host?.lowercased() ?? ""
+        let targetHost = url.host?.lowercased() ?? ""
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+
+        // 1. Đối với khung con (<iframe>): Chặn sạch mọi iframe bên thứ 3 (nơi chứa 99% banner & script quảng cáo)
+        if !isMainFrame {
+            if targetHost.isEmpty || currentHost.isEmpty {
+                decisionHandler(.allow)
+                return
             }
+            if Self.rootDomain(of: targetHost) != Self.rootDomain(of: currentHost) {
+                blockedAdsCount += 1
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+            return
+        }
+
+        // 2. Đối với trang chính (Main Frame):
+        // Cho phép nếu người dùng vừa gõ địa chỉ / bấm Dấu trang / bấm Back-Forward / đang ở Google Tìm kiếm
+        if Date() < allowNextCrossDomainLoadUntil ||
+           currentHost.isEmpty ||
+           targetHost.isEmpty ||
+           navigationAction.navigationType == .backForward ||
+           navigationAction.navigationType == .reload ||
+           Self.isSearchEngineHost(currentHost) {
+            decisionHandler(.allow)
+            return
+        }
+
+        let currentRoot = Self.rootDomain(of: currentHost)
+        let targetRoot = Self.rootDomain(of: targetHost)
+
+        // KHÓA TÊN MIỀN GỐC: Đang đọc truyện ở web A mà trang tự động nhảy hoặc gài bẫy sang domain B -> HỦY NGAY LẬP TỨC!
+        // Giữ nguyên trang truyện đang đọc 100%, bất chấp bọn quảng cáo đổi tên miền mới mỗi ngày!
+        if targetRoot != currentRoot {
+            blockedAdsCount += 1
+            decisionHandler(.cancel)
+            return
+        }
+
+        // Chặn luôn các đường dẫn redirect quảng cáo nội bộ kiểu /ads/click, /out?url=...
+        let pathAndQuery = ((url.path) + "?" + (url.query ?? "")).lowercased()
+        if pathAndQuery.contains("/popunder") || pathAndQuery.contains("/tabunder") ||
+           pathAndQuery.contains("/ads/click") || pathAndQuery.contains("/banner/click") {
+            blockedAdsCount += 1
+            decisionHandler(.cancel)
+            return
         }
 
         decisionHandler(.allow)
@@ -270,6 +372,7 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         translatedCount = 0
         pendingCount = 0
+        zapAdMode = false
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -282,14 +385,28 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        // Chỉ cho phép mở link target="_blank" nếu cùng tên miền với web truyện đang đọc (chặn quảng cáo nhảy tab)
         guard let targetURL = navigationAction.request.url else { return nil }
+        let adBlockOn = settingsStore?.adBlockEnabled ?? true
+
+        if !adBlockOn {
+            webView.load(URLRequest(url: targetURL))
+            return nil
+        }
+
+        // Nếu đang bật khiên chặn: chỉ cho phép mở link cùng trang truyện (và không trùng chính URL hiện tại - chống Tab-Under!)
         let currentHost = webView.url?.host?.lowercased() ?? ""
         let targetHost = targetURL.host?.lowercased() ?? ""
-
-        let adBlockOn = settingsStore?.adBlockEnabled ?? true
-        if !adBlockOn || currentHost.isEmpty || targetHost == currentHost || targetHost.hasSuffix("." + currentHost) || currentHost.hasSuffix("." + targetHost) {
-            webView.load(URLRequest(url: targetURL))
+        if !currentHost.isEmpty && !targetHost.isEmpty &&
+           Self.rootDomain(of: currentHost) == Self.rootDomain(of: targetHost) {
+            let cleanCur = (webView.url?.absoluteString ?? "").components(separatedBy: "#").first ?? ""
+            let cleanTgt = targetURL.absoluteString.components(separatedBy: "#").first ?? ""
+            if cleanCur != cleanTgt {
+                webView.load(URLRequest(url: targetURL))
+            } else {
+                blockedAdsCount += 1
+            }
+        } else {
+            blockedAdsCount += 1
         }
         return nil
     }
@@ -308,6 +425,16 @@ extension BrowserViewModel: WKScriptMessageHandler {
         if msgType == "stats" {
             translatedCount = (body["doneCount"] as? Int) ?? 0
             pendingCount = (body["pendingCount"] as? Int) ?? 0
+            return
+        }
+
+        if msgType == "adBlocked" {
+            blockedAdsCount += 1
+            return
+        }
+
+        if msgType == "zapExited" {
+            zapAdMode = false
             return
         }
 

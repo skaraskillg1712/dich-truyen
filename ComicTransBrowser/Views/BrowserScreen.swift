@@ -243,17 +243,45 @@ struct BrowserScreen: View {
                     .clipShape(Circle())
             }
 
-            // 4. Bật / Tắt Chặn Quảng Cáo & Đảo Tab
-            Button {
-                settings.adBlockEnabled.toggle()
-                viewModel.refreshAdBlocker(enabled: settings.adBlockEnabled)
-                viewModel.syncJSConfig()
+            // 4. Bật / Tắt Chặn Quảng Cáo & Khóa Nhảy Trang + Chạm ẩn QC thủ công
+            Menu {
+                Toggle("Khóa nhảy trang & Chặn quảng cáo", isOn: Binding(
+                    get: { settings.adBlockEnabled },
+                    set: { newVal in
+                        settings.adBlockEnabled = newVal
+                        viewModel.refreshAdBlocker(enabled: newVal)
+                        viewModel.syncJSConfig()
+                    }
+                ))
+
+                Button {
+                    viewModel.toggleZapAdMode()
+                } label: {
+                    Label(
+                        viewModel.zapAdMode ? "Thoát chế độ chạm ẩn QC" : "Chạm tay ẩn banner quảng cáo",
+                        systemImage: "hand.tap.fill"
+                    )
+                }
+
+                Button(role: .destructive) {
+                    viewModel.clearZappedAdsOnCurrentSite()
+                } label: {
+                    Label("Khôi phục các mục đã bấm ẩn", systemImage: "arrow.uturn.backward")
+                }
             } label: {
-                Image(systemName: settings.adBlockEnabled ? "shield.checkered" : "shield.slash")
+                Image(systemName: viewModel.zapAdMode ? "hand.tap.fill" : (settings.adBlockEnabled ? "shield.fill" : "shield.slash"))
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 32, height: 32)
-                    .background(settings.adBlockEnabled ? Color.teal.opacity(0.18) : Color(.secondarySystemBackground))
-                    .foregroundColor(settings.adBlockEnabled ? .teal : .secondary)
+                    .background(
+                        viewModel.zapAdMode
+                            ? Color.red.opacity(0.2)
+                            : (settings.adBlockEnabled ? Color.teal.opacity(0.18) : Color(.secondarySystemBackground))
+                    )
+                    .foregroundColor(
+                        viewModel.zapAdMode
+                            ? .red
+                            : (settings.adBlockEnabled ? .teal : .secondary)
+                    )
                     .clipShape(Circle())
             }
 
