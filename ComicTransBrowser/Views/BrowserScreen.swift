@@ -364,20 +364,21 @@ private struct ActiveTabBrowserContentView: View {
 
     private var bottomComicControlDock: some View {
         VStack(spacing: 6) {
-            // HÀNG 1: 3 Công tắc Bật / Tắt trực quan ngay trên màn hình
-            HStack(spacing: 6) {
+            // HÀNG 1: Tự dịch, Tự lưu, Nút chọn Chế độ 1 / Chế độ 2 & Nút Bắt đầu Cày & Lưu
+            HStack(spacing: 5) {
                 Button {
                     settings.autoTranslateOnScroll.toggle()
                     tabManager.syncAllJSConfigs()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: settings.autoTranslateOnScroll ? "bolt.fill" : "bolt.slash")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 10.5, weight: .bold))
                         Text(settings.autoTranslateOnScroll ? "Tự dịch: BẬT" : "Tự dịch: TẮT")
-                            .font(.system(size: 11.5, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(settings.autoTranslateOnScroll ? Color.blue : Color(.secondarySystemBackground))
                     .foregroundColor(settings.autoTranslateOnScroll ? .white : .secondary)
@@ -388,39 +389,82 @@ private struct ActiveTabBrowserContentView: View {
                     settings.autoSaveTranslatedChapter.toggle()
                     viewModel.showToast(
                         settings.autoSaveTranslatedChapter
-                            ? "💾 Đã BẬT Tự lưu: Đọc/dịch hết chương sẽ tự động lưu vào Kho Offline!"
+                            ? "💾 Đã BẬT Tự lưu: Dịch xong 100% ảnh trên trang sẽ tự động lưu vào Kho Offline!"
                             : "Đã TẮT Tự động lưu chương."
                     )
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: settings.autoSaveTranslatedChapter ? "externaldrive.fill.badge.checkmark" : "externaldrive")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 10.5, weight: .bold))
                         Text(settings.autoSaveTranslatedChapter ? "Tự lưu: BẬT" : "Tự lưu: TẮT")
-                            .font(.system(size: 11.5, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(settings.autoSaveTranslatedChapter ? Color.green : Color(.secondarySystemBackground))
                     .foregroundColor(settings.autoSaveTranslatedChapter ? .white : .secondary)
                     .clipShape(Capsule())
                 }
 
+                // Nút Chọn Chế Độ 1 (Kéo dọc 1 trang) / Chế Độ 2 (Lật từng trang)
+                Menu {
+                    Picker("Chọn chế độ web truyện", selection: Binding(
+                        get: { settings.autoPilotMode },
+                        set: { newMode in
+                            settings.autoPilotMode = newMode
+                            viewModel.showToast("✅ \(newMode.title): \(newMode.subtitle)")
+                        }
+                    )) {
+                        ForEach(AutoPilotCrawlMode.allCases) { mode in
+                            Label(mode.title, systemImage: mode.iconName)
+                                .tag(mode)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: settings.autoPilotMode.iconName)
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text(settings.autoPilotMode.shortBadge)
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        settings.autoPilotMode == .scrollSinglePage
+                            ? Color.indigo.opacity(0.15)
+                            : Color.orange.opacity(0.18)
+                    )
+                    .foregroundColor(
+                        settings.autoPilotMode == .scrollSinglePage
+                            ? .indigo
+                            : .orange
+                    )
+                    .clipShape(Capsule())
+                }
+
                 Button {
                     viewModel.toggleAutoPilot()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: viewModel.isAutoPilotRunning ? "stop.fill" : "play.fill")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 10.5, weight: .bold))
                         Text(
                             viewModel.isAutoPilotRunning
-                                ? (viewModel.sessionTotalSavedPages > 0 ? "Dừng (\(viewModel.sessionTotalSavedPages))" : "Dừng cày")
-                                : "Tự cày & Lưu"
+                                ? (viewModel.sessionTotalSavedPages > 0 ? "Dừng (\(viewModel.sessionTotalSavedPages))" : "Dừng")
+                                : "Cày & Lưu"
                         )
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 6)
                     .background(viewModel.isAutoPilotRunning ? Color.red : Color.indigo)
                     .foregroundColor(.white)
@@ -569,16 +613,22 @@ private struct ActiveTabBrowserContentView: View {
                     }
 
                     Button {
+                        settings.autoPilotMode = .scrollSinglePage
                         viewModel.startAutoPilot()
                     } label: {
-                        Label("Bắt đầu Tự cuộn + Tự lật trang → Dịch → Lưu", systemImage: "play.circle.fill")
+                        Label("Chạy Chế độ 1: Kéo dọc dịch hết 100% trang này rồi Lưu", systemImage: "arrow.down.square.fill")
+                    }
+
+                    Button {
+                        settings.autoPilotMode = .turnPages
+                        viewModel.startAutoPilot()
+                    } label: {
+                        Label("Chạy Chế độ 2: Dịch xong → Lưu → Tự bấm sang trang mới", systemImage: "arrow.forward.square.fill")
                     }
 
                     Divider()
 
-                    Toggle("Tự bấm sang ảnh / trang kế tiếp", isOn: $settings.autoPilotNextChapter)
-
-                    Picker("Giới hạn gom tối đa", selection: $settings.autoPilotMaxPages) {
+                    Picker("Giới hạn gom tối đa (Chế độ 2)", selection: $settings.autoPilotMaxPages) {
                         Text("Tối đa 50 ảnh/lần").tag(50)
                         Text("Tối đa 150 ảnh/lần").tag(150)
                         Text("Tối đa 300 ảnh/lần").tag(300)

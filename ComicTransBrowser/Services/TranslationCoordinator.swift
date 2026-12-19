@@ -94,6 +94,7 @@ final class TranslationCoordinator: ObservableObject {
 
     private var appleQueue: [QueuedAppleJob] = []
     private var isConsumingAppleSession: Bool = false
+    private var isWaitingForAppleSessionWake: Bool = false
     private var textCache: [String: String] = [:]
     private var imageBubblesCache: [String: [TranslatedBubble]] = [:]
 
@@ -396,13 +397,27 @@ final class TranslationCoordinator: ObservableObject {
     }
 
     private func kickNextAppleJobIfNeeded() {
-        guard !isConsumingAppleSession, let next = appleQueue.first else { return }
+        guard !isConsumingAppleSession, !isWaitingForAppleSessionWake, let next = appleQueue.first else { return }
+        isWaitingForAppleSessionWake = true
         appleWakeSignal.send(next.sourceCode)
+
+        // Bảo hiểm chống kẹt nếu SwiftUI chưa kịp gắn .translationTask trong 1.8 giây
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard let self = self else { return }
+            if self.isWaitingForAppleSessionWake && !self.isConsumingAppleSession {
+                self.isWaitingForAppleSessionWake = false
+                if !self.appleQueue.isEmpty {
+                    self.kickNextAppleJobIfNeeded()
+                }
+            }
+        }
     }
 
     #if canImport(Translation)
     @available(iOS 18.0, *)
     func consumeAppleQueue(session: TranslationSession, configuredSource: String) async {
+        isWaitingForAppleSessionWake = false
         guard !isConsumingAppleSession else { return }
         isConsumingAppleSession = true
         defer {

@@ -32,6 +32,48 @@ enum ComicFontStyle: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+/// 2 Chế độ Tự Cày & Lưu rõ ràng cho 2 kiểu web truyện khác nhau
+enum AutoPilotCrawlMode: String, CaseIterable, Codable, Identifiable {
+    /// Chế độ 1: Web truyện tải sẵn trên 1 trang dài (kéo từ trên xuống dưới), dịch xong 100% rồi Lưu, KHÔNG sang trang khác
+    case scrollSinglePage = "scroll_single"
+    /// Chế độ 2: Web truyện chia từng trang / từng ảnh phải bấm mới sang trang kế tiếp
+    case turnPages = "turn_pages"
+
+    var id: String { rawValue }
+
+    var shortBadge: String {
+        switch self {
+        case .scrollSinglePage: return "CĐ1: Kéo dọc"
+        case .turnPages: return "CĐ2: Lật trang"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .scrollSinglePage:
+            return "Chế độ 1: Truyện tải sẵn (Kéo từ trên xuống)"
+        case .turnPages:
+            return "Chế độ 2: Truyện từng trang (Tự bấm sang trang)"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .scrollSinglePage:
+            return "Tự kéo xuống dịch hết 100% ảnh của trang này rồi Lưu (Không nhảy sang trang khác)"
+        case .turnPages:
+            return "Dịch xong 100% trang hiện tại → Lưu → Tự bấm sang ảnh/trang mới để dịch tiếp"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .scrollSinglePage: return "arrow.down.square.fill"
+        case .turnPages: return "arrow.forward.square.fill"
+        }
+    }
+}
+
 @MainActor
 final class AppSettingsStore: ObservableObject {
     @AppStorage("ct_source_language") var sourceLanguageRaw: String = ComicSourceLanguage.auto.rawValue {
@@ -55,12 +97,12 @@ final class AppSettingsStore: ObservableObject {
         didSet { objectWillChange.send() }
     }
 
-    /// Khi chạy "Tự Cày & Lưu", tự động bấm sang trang ảnh mới / chương tiếp theo (Mặc định BẬT theo nhu cầu rảnh tay)
-    @AppStorage("ct_autopilot_next_chapter") var autoPilotNextChapter: Bool = true {
+    /// Chế độ Tự Cày & Lưu (Mặc định là Chế độ 1: Kéo dọc trên 1 trang, không tự nhảy trang!)
+    @AppStorage("ct_autopilot_mode") var autoPilotModeRaw: String = AutoPilotCrawlMode.scrollSinglePage.rawValue {
         didSet { objectWillChange.send() }
     }
 
-    /// Giới hạn số trang ảnh tối đa gom trong 1 lần bấm Tự Cày & Lưu để tránh tràn bộ nhớ nếu treo máy quên tắt
+    /// Giới hạn số trang ảnh tối đa gom trong 1 lần bấm Tự Cày & Lưu (Chế độ 2)
     @AppStorage("ct_autopilot_max_pages") var autoPilotMaxPages: Int = 150 {
         didSet { objectWillChange.send() }
     }
@@ -100,5 +142,10 @@ final class AppSettingsStore: ObservableObject {
     var fontStyle: ComicFontStyle {
         get { ComicFontStyle(rawValue: fontStyleRaw) ?? .comicChalk }
         set { fontStyleRaw = newValue.rawValue }
+    }
+
+    var autoPilotMode: AutoPilotCrawlMode {
+        get { AutoPilotCrawlMode(rawValue: autoPilotModeRaw) ?? .scrollSinglePage }
+        set { autoPilotModeRaw = newValue.rawValue }
     }
 }

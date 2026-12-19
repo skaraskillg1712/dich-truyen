@@ -61,6 +61,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     private var sessionSavedImageURLs: Set<String> = []
     private var sessionVisitedPageURLs: Set<String> = []
     private var consecutiveStallSteps: Int = 0
+    private var pendingFinishWaitRetries: Int = 0
     private var autoPilotGeneration: Int = 0
 
     init(
@@ -308,11 +309,13 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         sessionVisitedPageURLs.removeAll()
         sessionTotalSavedPages = 0
         consecutiveStallSteps = 0
+        pendingFinishWaitRetries = 0
 
         overlaysVisible = true
         settingsStore?.autoTranslateOnScroll = true
         syncJSConfig()
-        autoPilotStatusText = "Đang tự cuộn & dịch trang đầu tiên..."
+        let modeBadge = (settingsStore?.autoPilotMode ?? .scrollSinglePage).shortBadge
+        autoPilotStatusText = "\(modeBadge) • Đang bắt đầu quét & dịch 100% ảnh..."
         webView?.evaluateJavaScript(
             "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
             completionHandler: nil
@@ -394,7 +397,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
     // MARK: - Thu thập trang ảnh + bản dịch Tiếng Việt & Lưu vào Kho Offline
 
-    func collectChapterPagesForOffline() async -> (title: String, pageURL: String, items: [CollectedWebPageItem])? {
+    func collectChapterPagesForOffline() async -> (title: String, pageURL: String, items: [CollectedWebPageItem], remainingWorkCount: Int)? {
         guard let wv = webView else { return nil }
         let script = "window.__ComicTrans ? window.__ComicTrans.collectChapterImages() : null;"
         let rawResult: Any? = await withCheckedContinuation { continuation in
@@ -435,7 +438,8 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         guard !collected.isEmpty else { return nil }
         let title = (dict["title"] as? String) ?? pageTitle
         let pageURL = (dict["pageUrl"] as? String) ?? currentURLString
-        return (title, pageURL, collected)
+        let remainingWork = (dict["remainingWorkCount"] as? Int) ?? 0
+        return (title, pageURL, collected, remainingWork)
     }
 
     func saveCurrentChapterToOfflineLibrary(isAutoTriggered: Bool) async {
@@ -476,40 +480,83 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     fileprivate func handleAutoPilotStepFinished() async {
         guard isAutoPilotRunning, let store = libraryStore else { return }
         let gen = autoPilotGeneration
+        let crawlMode = settingsStore?.autoPilotMode ?? .scrollSinglePage
 
+        guard let collected = await collectChapterPagesForOffline() else {
+            stopAutoPilot()
+            showToast("Không tìm thấy ảnh truyện trên trang này.")
+            return
+        }
+
+        // Khóa bảo hiểm lần 2 bên phía Swift: Nếu vẫn còn ảnh chưa tải/dịch xong trên trang thì bắt đợi dịch xong 100% rồi mới lưu!
+        let missingTranslations = collected.items.filter { $0.preTranslatedBubbles == nil }.count
+        let totalUnfinished = max(collected.remainingWorkCount, missingTranslations)
+        if totalUnfinished > 0 && pendingFinishWaitRetries < 4 {
+            pendingFinishWaitRetries += 1
+            autoPilotStatusText = "\(crawlMode.shortBadge) • Đang đợi dịch nốt \(totalUnfinished) ảnh còn lại rồi mới lưu..."
+            webView?.evaluateJavaScript(
+                "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                completionHandler: nil
+            )
+            return
+        }
+        pendingFinishWaitRetries = 0
+
+        // CHẾ ĐỘ 1: Truyện tải sẵn trên 1 trang dài (kéo từ trên xuống) -> Lưu trọn 1 chương duy nhất rồi DỪNG LẠI, TUYỆT ĐỐI KHÔNG SANG TRANG!
+        if crawlMode == .scrollSinglePage {
+            autoPilotStatusText = "CĐ1 • Đã dịch xong 100%! Đang lưu trọn chương (\(collected.items.count) ảnh)..."
+            do {
+                let saved = try await store.saveTranslatedChapter(
+                    title: collected.title,
+                    pageURL: collected.pageURL,
+                    items: collected.items,
+                    coordinator: translationCoordinator,
+                    sourceLanguage: settingsStore?.sourceLanguage ?? .auto,
+                    engineMode: settingsStore?.engineMode ?? .appleOfflineFirst
+                )
+                let normURL = collected.pageURL.components(separatedBy: "#").first ?? collected.pageURL
+                lastAutoSavedNormalizedURL = normURL
+                sessionTotalSavedPages = saved.pages.count
+                stopAutoPilot()
+                showToast("🎉 Hoàn tất Chế độ 1! Đã dịch 100% & lưu trọn chương (\(saved.pages.count) trang Tiếng Việt) vào Kho Offline!")
+            } catch {
+                stopAutoPilot()
+                showToast("Lỗi lưu chương: \(error.localizedDescription)")
+            }
+            return
+        }
+
+        // CHẾ ĐỘ 2: Truyện chia lẻ từng trang / từng ảnh phải bấm mới sang trang -> Lưu trang hiện tại rồi mới tự bấm sang trang kế tiếp!
         var newlyAdded = 0
+        let currentCleanURL = collected.pageURL.components(separatedBy: "#").first ?? collected.pageURL
+        sessionVisitedPageURLs.insert(currentCleanURL)
 
-        if let collected = await collectChapterPagesForOffline() {
-            let currentCleanURL = collected.pageURL.components(separatedBy: "#").first ?? collected.pageURL
-            sessionVisitedPageURLs.insert(currentCleanURL)
-
-            let freshItems = collected.items.filter { !sessionSavedImageURLs.contains($0.imageURL) }
-            if !freshItems.isEmpty {
-                if activeSessionChapterID == nil {
-                    if let created = try? store.createIncrementalChapterSession(
-                        title: collected.title,
-                        sourceURL: collected.pageURL
-                    ) {
-                        activeSessionChapterID = created.id
-                    }
+        let freshItems = collected.items.filter { !sessionSavedImageURLs.contains($0.imageURL) }
+        if !freshItems.isEmpty {
+            if activeSessionChapterID == nil {
+                if let created = try? store.createIncrementalChapterSession(
+                    title: collected.title,
+                    sourceURL: collected.pageURL
+                ) {
+                    activeSessionChapterID = created.id
                 }
+            }
 
-                if let chapID = activeSessionChapterID {
-                    autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Đang đóng gói thêm \(freshItems.count) trang..."
-                    let added = await store.appendPagesToSessionChapter(
-                        chapterID: chapID,
-                        pageURL: collected.pageURL,
-                        items: freshItems,
-                        coordinator: translationCoordinator,
-                        sourceLanguage: settingsStore?.sourceLanguage ?? .auto,
-                        engineMode: settingsStore?.engineMode ?? .appleOfflineFirst
-                    )
-                    for it in freshItems {
-                        sessionSavedImageURLs.insert(it.imageURL)
-                    }
-                    newlyAdded = added
-                    sessionTotalSavedPages += added
+            if let chapID = activeSessionChapterID {
+                autoPilotStatusText = "CĐ2 • Đã lưu \(sessionTotalSavedPages) trang • Đang lưu thêm \(freshItems.count) trang đã dịch..."
+                let added = await store.appendPagesToSessionChapter(
+                    chapterID: chapID,
+                    pageURL: collected.pageURL,
+                    items: freshItems,
+                    coordinator: translationCoordinator,
+                    sourceLanguage: settingsStore?.sourceLanguage ?? .auto,
+                    engineMode: settingsStore?.engineMode ?? .appleOfflineFirst
+                )
+                for it in freshItems {
+                    sessionSavedImageURLs.insert(it.imageURL)
                 }
+                newlyAdded = added
+                sessionTotalSavedPages += added
             }
         }
 
@@ -523,14 +570,6 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
             return
         }
 
-        let shouldAdvance = settingsStore?.autoPilotNextChapter ?? true
-        if !shouldAdvance {
-            let total = sessionTotalSavedPages
-            stopAutoPilot()
-            showToast("✅ Đã dịch & lưu xong trang hiện tại (\(total) ảnh) vào Kho Offline!")
-            return
-        }
-
         if newlyAdded == 0 {
             consecutiveStallSteps += 1
         } else {
@@ -540,11 +579,11 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         if consecutiveStallSteps >= 2 {
             let total = sessionTotalSavedPages
             stopAutoPilot()
-            showToast("🎉 Hoàn tất! Đã tự cày, dịch & lưu trọn bộ \(total) trang vào Kho Offline!")
+            showToast("🎉 Hoàn tất Chế độ 2! Đã tự lật trang, dịch & lưu trọn bộ \(total) trang vào Kho Offline!")
             return
         }
 
-        autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Đang tự chuyển sang ảnh/trang kế..."
+        autoPilotStatusText = "CĐ2 • Đã lưu \(sessionTotalSavedPages) trang • Đang tự bấm sang ảnh/trang kế tiếp..."
         let advanceOutcome = await requestJSAdvanceToNextPage()
         guard isAutoPilotRunning, gen == autoPilotGeneration else { return }
 
@@ -563,7 +602,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
         case "clicked_in_page":
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_250_000_000)
+                try? await Task.sleep(nanoseconds: 1_350_000_000)
                 guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
                 self.webView?.evaluateJavaScript(
                     "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
@@ -577,7 +616,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
             if total > 0 {
                 showToast("🎉 Đã tới trang cuối! Lưu trọn bộ \(total) trang Tiếng Việt trong Kho Offline.")
             } else {
-                showToast("Không tìm thấy ảnh truyện hoặc trang kế tiếp.")
+                showToast("Không tìm thấy ảnh truyện hoặc nút sang trang kế tiếp.")
             }
         }
     }
@@ -895,11 +934,24 @@ extension BrowserViewModel: WKScriptMessageHandler {
         case "autoPilotProgress":
             let pct = (body["percent"] as? Int) ?? 0
             let done = (body["doneCount"] as? Int) ?? 0
+            let total = max(done, (body["totalCount"] as? Int) ?? done)
             let pend = (body["pendingCount"] as? Int) ?? 0
-            if sessionTotalSavedPages > 0 {
-                autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Cuộn \(pct)% (dịch \(done), chờ \(pend))..."
-            } else {
-                autoPilotStatusText = "Đang tự cuộn \(pct)% • Đã dịch \(done) ảnh (chờ \(pend))..."
+            let phase = (body["phase"] as? String) ?? "scrolling"
+            let modeBadge = (settingsStore?.autoPilotMode ?? .scrollSinglePage).shortBadge
+
+            switch phase {
+            case "waiting_viewport":
+                autoPilotStatusText = "\(modeBadge) • Chờ dịch xong khung này (\(done)/\(total) ảnh, đợi \(pend)) rồi mới kéo tiếp..."
+            case "waiting_final":
+                autoPilotStatusText = "\(modeBadge) • Đang dịch nốt \(pend) ảnh cuối (\(done)/\(total)) trước khi lưu..."
+            case "verifying_done":
+                autoPilotStatusText = "\(modeBadge) • Đã dịch đủ \(done)/\(total) ảnh! Chuẩn bị lưu..."
+            default:
+                if sessionTotalSavedPages > 0 {
+                    autoPilotStatusText = "\(modeBadge) • Đã lưu \(sessionTotalSavedPages) trang • Kéo \(pct)% (dịch \(done)/\(total))..."
+                } else {
+                    autoPilotStatusText = "\(modeBadge) • Đang kéo \(pct)% • Đã dịch \(done)/\(total) ảnh..."
+                }
             }
             return
 

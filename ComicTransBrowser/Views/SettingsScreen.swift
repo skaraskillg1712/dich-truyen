@@ -86,9 +86,16 @@ struct SettingsScreen: View {
 
                     Toggle("Tự động lưu chương vào Kho Offline khi dịch xong", isOn: $settings.autoSaveTranslatedChapter)
 
-                    Toggle("Tự bấm sang ảnh / trang mới khi chạy 'Tự cày & Lưu'", isOn: $settings.autoPilotNextChapter)
+                    Picker("Chế độ Cày & Lưu mặc định", selection: Binding(
+                        get: { settings.autoPilotMode },
+                        set: { settings.autoPilotMode = $0 }
+                    )) {
+                        ForEach(AutoPilotCrawlMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
 
-                    Picker("Giới hạn trang mỗi phiên Tự cày", selection: $settings.autoPilotMaxPages) {
+                    Picker("Giới hạn trang mỗi phiên (Chế độ 2)", selection: $settings.autoPilotMaxPages) {
                         Text("50 trang").tag(50)
                         Text("150 trang").tag(150)
                         Text("300 trang").tag(300)

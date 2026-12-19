@@ -174,12 +174,22 @@ final class OfflineLibraryStore: ObservableObject {
 
                 var finalBubbles = item.preTranslatedBubbles
                 if finalBubbles == nil, let coord = coordinator {
-                    let outcome = await coord.processComicImage(
+                    downloadStatusText = "Đang dịch nốt trang \(nextNumber) trước khi lưu vào Kho Offline..."
+                    var outcome = await coord.processComicImage(
                         uiImage,
                         imageKey: item.imageURL.isEmpty ? "crawl_\(chapterID)_\(nextNumber)" : item.imageURL,
                         sourceLanguage: sourceLanguage,
                         engineMode: engineMode
                     )
+                    if outcome.error != nil {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        outcome = await coord.processComicImage(
+                            uiImage,
+                            imageKey: "retry_crawl_\(chapterID)_\(nextNumber)",
+                            sourceLanguage: sourceLanguage,
+                            engineMode: engineMode
+                        )
+                    }
                     if outcome.error == nil {
                         finalBubbles = outcome.bubbles
                     }
@@ -265,15 +275,25 @@ final class OfflineLibraryStore: ObservableObject {
                     continue
                 }
 
-                // Nếu trang ảnh đã dịch trên web rồi thì lấy luôn bản dịch đó; nếu chưa thì dịch bổ sung ngay lúc lưu!
+                // Nếu trang ảnh đã dịch trên web rồi thì lấy luôn bản dịch đó; nếu chưa thì dịch bổ sung đầy đủ ngay lúc lưu!
                 var finalBubbles = item.preTranslatedBubbles
                 if finalBubbles == nil, let coord = coordinator {
-                    let outcome = await coord.processComicImage(
+                    downloadStatusText = "Đang dịch nốt trang \(index + 1)/\(total) trước khi lưu..."
+                    var outcome = await coord.processComicImage(
                         uiImage,
                         imageKey: item.imageURL.isEmpty ? "save_\(chapterID)_\(index)" : item.imageURL,
                         sourceLanguage: sourceLanguage,
                         engineMode: engineMode
                     )
+                    if outcome.error != nil {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        outcome = await coord.processComicImage(
+                            uiImage,
+                            imageKey: "retry_save_\(chapterID)_\(index)",
+                            sourceLanguage: sourceLanguage,
+                            engineMode: engineMode
+                        )
+                    }
                     if outcome.error == nil {
                         finalBubbles = outcome.bubbles
                     }

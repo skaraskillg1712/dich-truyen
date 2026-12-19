@@ -500,7 +500,7 @@ enum ComicScannerScript {
           return false;
         }
         if (rect.width >= 185 && rect.height >= 42) return true;
-        if (nw >= 380 && nh >= 60 && rect.width >= 150) return true;
+        if (nw >= 380 && nh >= 60 && (rect.width >= 120 || rect.width === 0)) return true;
         return false;
       }
 
@@ -847,6 +847,9 @@ enum ComicScannerScript {
 
           (async () => {
             const dataUrl = await tryExtractDataURL(img);
+            if ((rec.key || "").startsWith("blob:") && dataUrl) {
+              rec.blobDataUrl = dataUrl;
+            }
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
               window.webkit.messageHandlers.comicTrans.postMessage({
                 type: "translateImage",
@@ -877,7 +880,122 @@ enum ComicScannerScript {
         checkManualScrollChapterCompletion(doneCount, pendingCount);
       }
 
-      // Phát hiện khi người dùng tự vuốt đọc tới cuối chương & mọi ảnh đã dịch xong -> báo cho chế độ "Tự lưu"
+      function wakeSingleLazyImage(img) {
+        if (!img || img.classList.contains("__ct_ad_hidden__")) return;
+        const lazy =
+          img.getAttribute("data-src") ||
+          img.getAttribute("data-original") ||
+          img.getAttribute("data-lazy-src") ||
+          img.getAttribute("data-lazy") ||
+          img.getAttribute("data-echo") ||
+          img.getAttribute("data-url");
+        if (
+          lazy &&
+          (!img.src ||
+            img.src.includes("1x1") ||
+            img.src.includes("blank") ||
+            img.src.includes("spacer") ||
+            img.src.includes("loading") ||
+            img.naturalWidth <= 16)
+        ) {
+          try { img.src = new URL(lazy, location.href).href; } catch (e) { img.src = lazy; }
+        }
+        const lazySrcset = img.getAttribute("data-srcset");
+        if (lazySrcset && !img.srcset) {
+          img.srcset = lazySrcset;
+        }
+        img.loading = "eager";
+        watchImage(img);
+        if (img.complete && img.naturalWidth > 120) {
+          enqueueImage(img, false);
+        }
+      }
+
+      function wakeLazyImagesNearViewport() {
+        document.querySelectorAll("img").forEach((img) => {
+          const r = img.getBoundingClientRect();
+          if (r.top <= window.innerHeight + 2200) {
+            wakeSingleLazyImage(img);
+          }
+        });
+      }
+
+      function wakeAllLazyImagesInDocument() {
+        document.querySelectorAll("img").forEach(wakeSingleLazyImage);
+      }
+
+      function isPotentialLoadingComicImage(img) {
+        if (!img || img.tagName !== "IMG") return false;
+        if (img.classList.contains("__ct_ad_hidden__")) return false;
+        if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return false;
+        const url = resolveImageURL(img).toLowerCase();
+        if (!url || url.endsWith(".svg") || url.includes("logo") || url.includes("avatar") || isAdURL(url)) {
+          return false;
+        }
+        const hasLazyAttr = !!(
+          img.getAttribute("data-src") ||
+          img.getAttribute("data-original") ||
+          img.getAttribute("data-lazy-src") ||
+          img.getAttribute("data-lazy") ||
+          img.getAttribute("data-echo") ||
+          img.getAttribute("data-url")
+        );
+        const r = img.getBoundingClientRect();
+        if (r.width < 140 && r.height < 100 && !hasLazyAttr) return false;
+        const now = Date.now();
+        if (!img.__ctLoadWaitStart) img.__ctLoadWaitStart = now;
+        return (now - img.__ctLoadWaitStart) < 13000;
+      }
+
+      // Kiểm toán toàn bộ ảnh truyện (hoặc từ đầu trang tới đáy màn hình hiện tại) để ĐẢM BẢO 100% ảnh đã dịch xong mới kéo tiếp / lưu!
+      function auditComicImages(limitToAboveAndViewport, allowAutoRetry) {
+        let loadingCount = 0;
+        let untranslatedCount = 0;
+        let doneCount = 0;
+        let totalComicCount = 0;
+
+        const imgs = document.querySelectorAll("img");
+        imgs.forEach((img) => {
+          if (img.classList.contains("__ct_ad_hidden__")) return;
+          if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return;
+
+          const r = img.getBoundingClientRect();
+          if (limitToAboveAndViewport && r.top > window.innerHeight + 150) {
+            return;
+          }
+
+          if (!img.complete || !(img.naturalWidth > 0)) {
+            if (isPotentialLoadingComicImage(img)) {
+              loadingCount++;
+            }
+            return;
+          }
+
+          if (!(img.naturalWidth > 120) || !isComicImage(img)) return;
+          totalComicCount++;
+          enqueueImage(img, false);
+
+          const rec = state.tracked.get(img);
+          if (rec && rec.status === "error" && allowAutoRetry && !rec.retriedOnce) {
+            rec.retriedOnce = true;
+            enqueueImage(img, true);
+            untranslatedCount++;
+          } else if (!rec || rec.status === "idle" || rec.status === "queued" || rec.status === "processing") {
+            untranslatedCount++;
+          } else if (rec.status === "done") {
+            doneCount++;
+          }
+        });
+
+        return {
+          loadingCount: loadingCount,
+          untranslatedCount: untranslatedCount,
+          doneCount: doneCount,
+          totalComicCount: totalComicCount
+        };
+      }
+
+      // Phát hiện khi người dùng tự vuốt đọc tới cuối chương & 100% ảnh trên trang đã dịch xong -> báo cho chế độ "Tự lưu"
       function checkManualScrollChapterCompletion(doneCount, pendingCount) {
         if (state.autoPilotTimer) return;
         if (doneCount < 1 || pendingCount > 0) return;
@@ -891,40 +1009,19 @@ enum ComicScannerScript {
 
         const scrolledBottom = window.innerHeight + window.scrollY;
         if (scrolledBottom >= docH - Math.max(220, window.innerHeight * 0.45)) {
+          const full = auditComicImages(false, false);
+          if (full.loadingCount > 0 || full.untranslatedCount > 0 || full.doneCount < 1) {
+            return;
+          }
           state.manualFinishNotifiedForUrl = location.href;
           if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
             window.webkit.messageHandlers.comicTrans.postMessage({
               type: "manualChapterFinished",
               pageUrl: location.href,
-              doneCount: doneCount
+              doneCount: full.doneCount
             });
           }
         }
-      }
-
-      // Động cơ Tự động Cuộn -> Đánh thức ảnh Lazy-load -> Dịch hết 100% -> Báo Swift tự động Lưu!
-      function wakeLazyImagesNearViewport() {
-        const imgs = document.querySelectorAll("img");
-        imgs.forEach((img) => {
-          if (img.classList.contains("__ct_ad_hidden__")) return;
-          const r = img.getBoundingClientRect();
-          if (r.top <= window.innerHeight + 2200) {
-            const lazy =
-              img.getAttribute("data-src") ||
-              img.getAttribute("data-original") ||
-              img.getAttribute("data-lazy-src") ||
-              img.getAttribute("data-echo") ||
-              img.getAttribute("data-url");
-            if (lazy && (!img.src || img.src.includes("1x1") || img.src.includes("blank") || img.naturalWidth <= 10)) {
-              try { img.src = new URL(lazy, location.href).href; } catch (e) { img.src = lazy; }
-            }
-            img.loading = "eager";
-            watchImage(img);
-            if (img.complete && img.naturalWidth > 120) {
-              enqueueImage(img, false);
-            }
-          }
-        });
       }
 
       function startAutoPilotScroll() {
@@ -937,71 +1034,107 @@ enum ComicScannerScript {
           if (state.adBlock) sweepVisualAds();
           wakeLazyImagesNearViewport();
 
-          let doneCount = 0;
-          state.tracked.forEach((rec) => {
-            if (rec.status === "done") doneCount++;
-          });
-          const pending = state.queue.length + state.inflightCount;
-
           const docH = Math.max(
             document.documentElement.scrollHeight || 1,
             (document.body && document.body.scrollHeight) || 1
           );
           const maxScroll = Math.max(1, docH - window.innerHeight);
           const percent = Math.min(100, Math.round((window.scrollY / maxScroll) * 100));
-          const atBottom = (window.innerHeight + window.scrollY) >= (docH - 90);
-
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-            window.webkit.messageHandlers.comicTrans.postMessage({
-              type: "autoPilotProgress",
-              percent: percent,
-              doneCount: doneCount,
-              pendingCount: pending
-            });
-          }
-
-          // Nếu đang có >= 3 ảnh đang dịch dở ngay tại chỗ thì đợi chip dịch vơi bớt rồi mới cuộn tiếp để không sót ảnh nào!
-          if (pending >= 3 && !atBottom) {
-            return;
-          }
+          const atBottom = (window.innerHeight + window.scrollY) >= (docH - 85);
 
           if (!atBottom) {
             state.autoPilotBottomTicks = 0;
-            const stepPx = Math.max(260, Math.round(window.innerHeight * 0.62));
+            const seenAudit = auditComicImages(true, true);
+            const allAudit = auditComicImages(false, false);
+            const blockingHere = seenAudit.loadingCount + seenAudit.untranslatedCount;
+
+            if (blockingHere > 0) {
+              // Khóa chặt: Phải tải & dịch XONG 100% ảnh ở vùng đã đi qua + khung hình hiện tại rồi mới được cuộn xuống tiếp!
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+                window.webkit.messageHandlers.comicTrans.postMessage({
+                  type: "autoPilotProgress",
+                  phase: "waiting_viewport",
+                  percent: percent,
+                  doneCount: allAudit.doneCount,
+                  totalCount: Math.max(allAudit.totalComicCount, seenAudit.totalComicCount),
+                  pendingCount: blockingHere
+                });
+              }
+              return;
+            }
+
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+              window.webkit.messageHandlers.comicTrans.postMessage({
+                type: "autoPilotProgress",
+                phase: "scrolling",
+                percent: percent,
+                doneCount: allAudit.doneCount,
+                totalCount: allAudit.totalComicCount,
+                pendingCount: state.queue.length + state.inflightCount
+              });
+            }
+
+            const stepPx = Math.max(240, Math.round(window.innerHeight * 0.65));
             window.scrollBy({ top: stepPx, left: 0, behavior: "smooth" });
           } else {
-            // Đã chạm đáy trang -> kiểm tra xem còn ảnh nào đang tải dở không
-            const loadingComicImgs = Array.from(document.querySelectorAll("img")).filter((im) => {
-              if (im.classList.contains("__ct_ad_hidden__") || im.closest("nav, header, footer")) return false;
-              const r = im.getBoundingClientRect();
-              return r.width >= 180 && !im.complete;
-            });
+            // Đã chạm đáy trang -> Đánh thức toàn bộ ảnh lazy còn sót trên toàn trang!
+            wakeAllLazyImagesInDocument();
+            const refreshedDocH = Math.max(
+              document.documentElement.scrollHeight || 1,
+              (document.body && document.body.scrollHeight) || 1
+            );
+            if ((window.innerHeight + window.scrollY) < (refreshedDocH - 95)) {
+              // Trang vừa dãn dài thêm do ảnh mới tải ra -> tiếp tục cuộn xuống!
+              state.autoPilotBottomTicks = 0;
+              window.scrollBy({ top: Math.max(240, Math.round(window.innerHeight * 0.6)), left: 0, behavior: "smooth" });
+              return;
+            }
 
-            // Xếp hàng nốt mọi ảnh truyện đã tải xong trên toàn trang
-            document.querySelectorAll("img").forEach((im) => {
-              if (im.complete && im.naturalWidth > 120) enqueueImage(im, false);
-            });
+            const full = auditComicImages(false, true);
+            const remaining = full.loadingCount + full.untranslatedCount + state.queue.length + state.inflightCount;
 
-            const latestPending = state.queue.length + state.inflightCount;
-            if (latestPending === 0 && (loadingComicImgs.length === 0 || state.autoPilotBottomTicks >= 7)) {
-              state.autoPilotBottomTicks++;
-              // Nếu đã có ảnh dịch xong ở trang này, chỉ cần xác nhận nhanh 1 nhịp (~0.55s) là chuyển sang ảnh/trang kế ngay!
-              const neededTicks = doneCount >= 1 ? 1 : 3;
-              if (state.autoPilotBottomTicks >= neededTicks) {
-                stopAutoPilotScroll();
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-                  window.webkit.messageHandlers.comicTrans.postMessage({
-                    type: "autoPilotFinished",
-                    pageUrl: location.href,
-                    doneCount: doneCount
-                  });
-                }
+            if (remaining > 0) {
+              // TUYỆT ĐỐI KHÔNG ĐẾM NHỊP KẾT THÚC KHI VẪN CÒN DÙ CHỈ 1 ẢNH ĐANG TẢI HOẶC ĐANG DỊCH!
+              state.autoPilotBottomTicks = 0;
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+                window.webkit.messageHandlers.comicTrans.postMessage({
+                  type: "autoPilotProgress",
+                  phase: "waiting_final",
+                  percent: 100,
+                  doneCount: full.doneCount,
+                  totalCount: full.totalComicCount,
+                  pendingCount: remaining
+                });
               }
-            } else {
-              state.autoPilotBottomTicks = Math.min(7, state.autoPilotBottomTicks + 1);
+              return;
+            }
+
+            // Toàn bộ ảnh trên trang đã dịch xong 100% (remaining === 0) -> chờ ổn định 3 nhịp (~1.56s) để chắc chắn không còn ảnh lazy nào bung thêm
+            state.autoPilotBottomTicks++;
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+              window.webkit.messageHandlers.comicTrans.postMessage({
+                type: "autoPilotProgress",
+                phase: "verifying_done",
+                percent: 100,
+                doneCount: full.doneCount,
+                totalCount: full.totalComicCount,
+                pendingCount: 0
+              });
+            }
+
+            if (state.autoPilotBottomTicks >= 3) {
+              stopAutoPilotScroll();
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+                window.webkit.messageHandlers.comicTrans.postMessage({
+                  type: "autoPilotFinished",
+                  pageUrl: location.href,
+                  doneCount: full.doneCount,
+                  totalCount: full.totalComicCount
+                });
+              }
             }
           }
-        }, 550);
+        }, 520);
       }
 
       function stopAutoPilotScroll() {
@@ -1450,26 +1583,33 @@ enum ComicScannerScript {
         collectChapterImages: function() {
           const pages = [];
           const seen = new Set();
+          const full = auditComicImages(false, false);
           const imgs = Array.from(document.querySelectorAll("img"));
           for (const img of imgs) {
             if (img.classList.contains("__ct_ad_hidden__")) continue;
             const url = resolveImageURL(img);
-            if (!url || url.startsWith("blob:") || isAdURL(url)) continue;
-            if (!isComicImage(img) && !(img.naturalWidth >= 380 && img.naturalHeight >= 60)) continue;
+            if (!url || isAdURL(url)) continue;
+            if (!isComicImage(img)) continue;
             if (seen.has(url)) continue;
-            seen.add(url);
 
             const rec = state.tracked.get(img);
+            const inlineDataUrl = url.startsWith("data:image/")
+              ? url
+              : (url.startsWith("blob:") && rec && rec.blobDataUrl ? rec.blobDataUrl : null);
+            if (url.startsWith("blob:") && !inlineDataUrl) continue;
+
+            seen.add(url);
             const bubbles = (rec && rec.status === "done" && Array.isArray(rec.bubbles)) ? rec.bubbles : null;
             pages.push({
               url: url,
-              dataUrl: url.startsWith("data:image/") ? url : null,
+              dataUrl: inlineDataUrl,
               bubbles: bubbles
             });
           }
           return {
             title: document.title || "Chương truyện Offline",
             pageUrl: location.href,
+            remainingWorkCount: full.loadingCount + full.untranslatedCount + state.queue.length + state.inflightCount,
             pages: pages
           };
         }
