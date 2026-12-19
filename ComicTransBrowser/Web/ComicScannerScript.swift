@@ -154,7 +154,10 @@ enum ComicScannerScript {
         byImageId: new Map(),
         rootLayer: null,
         zapBanner: null,
-        syncScheduled: false
+        syncScheduled: false,
+        autoPilotTimer: null,
+        autoPilotBottomTicks: 0,
+        manualFinishNotifiedForUrl: ""
       };
 
       const AD_SNIPPETS = [
@@ -868,6 +871,142 @@ enum ComicScannerScript {
             pendingCount: pendingCount
           });
         }
+        checkManualScrollChapterCompletion(doneCount, pendingCount);
+      }
+
+      // Phát hiện khi người dùng tự vuốt đọc tới cuối chương & mọi ảnh đã dịch xong -> báo cho chế độ "Tự lưu"
+      function checkManualScrollChapterCompletion(doneCount, pendingCount) {
+        if (state.autoPilotTimer) return;
+        if (doneCount < 1 || pendingCount > 0) return;
+        if (state.manualFinishNotifiedForUrl === location.href) return;
+
+        const docH = Math.max(
+          document.documentElement.scrollHeight || 0,
+          (document.body && document.body.scrollHeight) || 0
+        );
+        if (docH < 400) return;
+
+        const scrolledBottom = window.innerHeight + window.scrollY;
+        if (scrolledBottom >= docH - Math.max(220, window.innerHeight * 0.45)) {
+          state.manualFinishNotifiedForUrl = location.href;
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({
+              type: "manualChapterFinished",
+              pageUrl: location.href,
+              doneCount: doneCount
+            });
+          }
+        }
+      }
+
+      // Động cơ Tự động Cuộn -> Đánh thức ảnh Lazy-load -> Dịch hết 100% -> Báo Swift tự động Lưu!
+      function wakeLazyImagesNearViewport() {
+        const imgs = document.querySelectorAll("img");
+        imgs.forEach((img) => {
+          if (img.classList.contains("__ct_ad_hidden__")) return;
+          const r = img.getBoundingClientRect();
+          if (r.top <= window.innerHeight + 2200) {
+            const lazy =
+              img.getAttribute("data-src") ||
+              img.getAttribute("data-original") ||
+              img.getAttribute("data-lazy-src") ||
+              img.getAttribute("data-echo") ||
+              img.getAttribute("data-url");
+            if (lazy && (!img.src || img.src.includes("1x1") || img.src.includes("blank") || img.naturalWidth <= 10)) {
+              try { img.src = new URL(lazy, location.href).href; } catch (e) { img.src = lazy; }
+            }
+            img.loading = "eager";
+            watchImage(img);
+            if (img.complete && img.naturalWidth > 120) {
+              enqueueImage(img, false);
+            }
+          }
+        });
+      }
+
+      function startAutoPilotScroll() {
+        stopAutoPilotScroll();
+        state.autoTranslate = true;
+        state.autoPilotBottomTicks = 0;
+        wakeLazyImagesNearViewport();
+
+        state.autoPilotTimer = setInterval(() => {
+          if (state.adBlock) sweepVisualAds();
+          wakeLazyImagesNearViewport();
+
+          let doneCount = 0;
+          state.tracked.forEach((rec) => {
+            if (rec.status === "done") doneCount++;
+          });
+          const pending = state.queue.length + state.inflightCount;
+
+          const docH = Math.max(
+            document.documentElement.scrollHeight || 1,
+            (document.body && document.body.scrollHeight) || 1
+          );
+          const maxScroll = Math.max(1, docH - window.innerHeight);
+          const percent = Math.min(100, Math.round((window.scrollY / maxScroll) * 100));
+          const atBottom = (window.innerHeight + window.scrollY) >= (docH - 90);
+
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({
+              type: "autoPilotProgress",
+              percent: percent,
+              doneCount: doneCount,
+              pendingCount: pending
+            });
+          }
+
+          // Nếu đang có >= 3 ảnh đang dịch dở ngay tại chỗ thì đợi chip dịch vơi bớt rồi mới cuộn tiếp để không sót ảnh nào!
+          if (pending >= 3 && !atBottom) {
+            return;
+          }
+
+          if (!atBottom) {
+            state.autoPilotBottomTicks = 0;
+            const stepPx = Math.max(260, Math.round(window.innerHeight * 0.62));
+            window.scrollBy({ top: stepPx, left: 0, behavior: "smooth" });
+          } else {
+            // Đã chạm đáy trang -> kiểm tra xem còn ảnh nào đang tải dở không
+            const loadingComicImgs = Array.from(document.querySelectorAll("img")).filter((im) => {
+              if (im.classList.contains("__ct_ad_hidden__") || im.closest("nav, header, footer")) return false;
+              const r = im.getBoundingClientRect();
+              return r.width >= 180 && !im.complete;
+            });
+
+            // Xếp hàng nốt mọi ảnh truyện đã tải xong trên toàn trang
+            document.querySelectorAll("img").forEach((im) => {
+              if (im.complete && im.naturalWidth > 120) enqueueImage(im, false);
+            });
+
+            const latestPending = state.queue.length + state.inflightCount;
+            if (latestPending === 0 && (loadingComicImgs.length === 0 || state.autoPilotBottomTicks >= 8)) {
+              state.autoPilotBottomTicks++;
+              // Đợi 3 nhịp (~1.9s) ở đáy xác nhận trang không nở thêm ảnh mới & đã dịch xong 100%
+              if (state.autoPilotBottomTicks >= 3) {
+                stopAutoPilotScroll();
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+                  window.webkit.messageHandlers.comicTrans.postMessage({
+                    type: "autoPilotFinished",
+                    pageUrl: location.href,
+                    doneCount: doneCount
+                  });
+                }
+              }
+            } else {
+              // Tối đa đợi ảnh hỏng không quá 8 nhịp
+              state.autoPilotBottomTicks = Math.min(8, state.autoPilotBottomTicks + 1);
+            }
+          }
+        }, 650);
+      }
+
+      function stopAutoPilotScroll() {
+        if (state.autoPilotTimer) {
+          clearInterval(state.autoPilotTimer);
+          state.autoPilotTimer = null;
+        }
+        state.autoPilotBottomTicks = 0;
       }
 
       function renderTranslatedBubbles(payload) {
@@ -1003,7 +1142,12 @@ enum ComicScannerScript {
         }
       });
 
-      window.addEventListener("scroll", scheduleSyncAllPositions, { passive: true });
+      window.addEventListener("scroll", () => {
+        scheduleSyncAllPositions();
+        let doneCount = 0;
+        state.tracked.forEach((rec) => { if (rec.status === "done") doneCount++; });
+        checkManualScrollChapterCompletion(doneCount, state.queue.length + state.inflightCount);
+      }, { passive: true });
       window.addEventListener("resize", scheduleSyncAllPositions, { passive: true });
 
       function boot() {
@@ -1091,30 +1235,73 @@ enum ComicScannerScript {
           });
           this.translateVisibleNow();
         },
+        startAutoPilot: function() {
+          startAutoPilotScroll();
+        },
+        stopAutoPilot: function() {
+          stopAutoPilotScroll();
+        },
+        clickNextChapter: function() {
+          const curClean = location.href.split("#")[0];
+          const links = Array.from(document.querySelectorAll("a[href]"));
+          const nextRegex = /(chương\s*sau|chap\s*sau|chương\s*tiếp|chap\s*tiếp|next\s*chap|next\s*ep|^next$|下一话|下一章|下一页|다음\s*화|다음화|次の話|次へ)/i;
+
+          let bestUrl = "";
+          for (const a of links) {
+            if (a.classList.contains("__ct_ad_hidden__")) continue;
+            const raw = a.getAttribute("href") || "";
+            if (!raw || raw.startsWith("#") || raw.toLowerCase().startsWith("javascript:")) continue;
+            let full = "";
+            try {
+              const u = new URL(raw, location.href);
+              if (!sameSite(u.hostname, location.hostname)) continue;
+              if (u.href.split("#")[0] === curClean) continue;
+              full = u.href;
+            } catch (e) { continue; }
+
+            const rel = (a.getAttribute("rel") || "").toLowerCase();
+            const cls = ((a.id || "") + " " + (a.className || "")).toLowerCase();
+            const txt = (a.textContent || "").replace(/\s+/g, " ").trim();
+
+            if (rel === "next" || (txt.length <= 26 && nextRegex.test(txt))) {
+              bestUrl = full;
+              break;
+            }
+            if (!bestUrl && /\b(next[-_]?chap|chap[-_]?next|btn[-_]?next)\b/.test(cls)) {
+              bestUrl = full;
+            }
+          }
+
+          if (bestUrl) {
+            location.assign(bestUrl);
+            return true;
+          }
+          return false;
+        },
         collectChapterImages: function() {
-          const urls = [];
+          const pages = [];
           const seen = new Set();
           const imgs = Array.from(document.querySelectorAll("img"));
           for (const img of imgs) {
             if (img.classList.contains("__ct_ad_hidden__")) continue;
             const url = resolveImageURL(img);
-            if (!url || url.startsWith("data:") || url.startsWith("blob:") || isAdURL(url)) continue;
-            const rect = img.getBoundingClientRect();
-            const nw = img.naturalWidth || 0;
-            const nh = img.naturalHeight || 0;
-            const looksComic =
-              (rect.width >= 180 && (rect.height >= 180 || !img.complete)) ||
-              (nw >= 380 && nh >= 380) ||
-              (!img.complete && !img.closest("nav, header, footer"));
-            if (looksComic && !seen.has(url)) {
-              seen.add(url);
-              urls.push(url);
-            }
+            if (!url || url.startsWith("blob:") || isAdURL(url)) continue;
+            if (!isComicImage(img) && !(img.naturalWidth >= 380 && img.naturalHeight >= 60)) continue;
+            if (seen.has(url)) continue;
+            seen.add(url);
+
+            const rec = state.tracked.get(img);
+            const bubbles = (rec && rec.status === "done" && Array.isArray(rec.bubbles)) ? rec.bubbles : null;
+            pages.push({
+              url: url,
+              dataUrl: url.startsWith("data:image/") ? url : null,
+              bubbles: bubbles
+            });
           }
           return {
             title: document.title || "Chương truyện Offline",
             pageUrl: location.href,
-            images: urls
+            pages: pages
           };
         }
       };

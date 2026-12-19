@@ -167,6 +167,7 @@ struct OfflineChapterReaderView: View {
     @State private var overlaysVisible: Bool = true
     @State private var translatingPageIDs: Set<String> = []
     @State private var isBatchTranslatingAll: Bool = false
+    @State private var exportAlertMessage: String? = nil
 
     private var chapter: OfflineChapter? {
         libraryStore.chapters.first(where: { $0.id == chapterID })
@@ -207,6 +208,12 @@ struct OfflineChapterReaderView: View {
 
                         Menu {
                             Button {
+                                exportTranslatedPagesToPhotos(currentChapter)
+                            } label: {
+                                Label("Xuất ảnh Tiếng Việt vào Album Ảnh iPhone", systemImage: "photo.on.rectangle")
+                            }
+
+                            Button {
                                 batchTranslateEntireChapter(currentChapter)
                             } label: {
                                 Label("Dịch trước toàn bộ chương", systemImage: "sparkles")
@@ -221,6 +228,14 @@ struct OfflineChapterReaderView: View {
                             Image(systemName: "ellipsis.circle")
                         }
                     }
+                }
+                .alert("Thông báo", isPresented: Binding(
+                    get: { exportAlertMessage != nil },
+                    set: { if !$0 { exportAlertMessage = nil } }
+                )) {
+                    Button("Đóng", role: .cancel) { exportAlertMessage = nil }
+                } message: {
+                    Text(exportAlertMessage ?? "")
                 }
             } else {
                 Text("Không tìm thấy chương truyện.")
@@ -248,6 +263,23 @@ struct OfflineChapterReaderView: View {
                     bubbles: outcome.bubbles
                 )
             }
+        }
+    }
+
+    private func exportTranslatedPagesToPhotos(_ currentChapter: OfflineChapter) {
+        Task {
+            var exportedCount = 0
+            for page in currentChapter.pages {
+                guard let baseImg = libraryStore.loadPageImage(chapter: currentChapter, page: page) else { continue }
+                let flattened = OfflineLibraryStore.renderFlattenedImage(
+                    baseImage: baseImg,
+                    bubbles: page.cachedBubbles ?? [],
+                    fontScale: settings.fontScale
+                )
+                UIImageWriteToSavedPhotosAlbum(flattened, nil, nil, nil)
+                exportedCount += 1
+            }
+            exportAlertMessage = "Đã xuất \(exportedCount) trang truyện đã ghép cứng chữ Tiếng Việt vào ứng dụng Ảnh (Photos) trên iPhone!"
         }
     }
 

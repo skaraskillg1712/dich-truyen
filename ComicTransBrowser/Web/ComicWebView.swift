@@ -32,18 +32,29 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @Published var lastEngineLabel: String = "Offline"
     @Published var isSavingChapter: Bool = false
 
+    /// Trạng thái chế độ Tự động Cuộn -> Tự Dịch -> Tự Lưu
+    @Published var isAutoPilotRunning: Bool = false
+    @Published var autoPilotStatusText: String? = nil
+    @Published var toastMessage: String? = nil
+
     fileprivate(set) var webView: WKWebView?
     weak var translationCoordinator: TranslationCoordinator?
     weak var settingsStore: AppSettingsStore?
+    weak var libraryStore: OfflineLibraryStore?
 
     private var kvoObservations: [NSKeyValueObservation] = []
     private var hasLoadedInitialPage = false
-    /// Đánh dấu lần chuyển trang do chính người dùng gõ thanh địa chỉ hoặc chọn Dấu trang
     private var allowNextCrossDomainLoadUntil: Date = .distantPast
+    private var lastAutoSavedNormalizedURL: String = ""
 
-    func attach(coordinator: TranslationCoordinator, settings: AppSettingsStore) {
+    func attach(
+        coordinator: TranslationCoordinator,
+        settings: AppSettingsStore,
+        library: OfflineLibraryStore
+    ) {
         self.translationCoordinator = coordinator
         self.settingsStore = settings
+        self.libraryStore = library
         syncJSConfig()
     }
 
@@ -58,7 +69,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let contentController = WKUserContentController()
-        // Chạy khiên khóa popup & quảng cáo ngay từ .atDocumentStart (trước mọi script quảng cáo của trang)
         let earlyShieldScript = WKUserScript(
             source: ComicScannerScript.earlyShieldSource,
             injectionTime: .atDocumentStart,
@@ -91,7 +101,11 @@ final class BrowserViewModel: NSObject, ObservableObject {
 
         if !hasLoadedInitialPage {
             hasLoadedInitialPage = true
-            let startURL = settingsStore?.homeURL ?? "https://m.baozimh.com"
+            let savedLast = settingsStore?.lastVisitedURL ?? ""
+            let remember = settingsStore?.rememberLastURL ?? true
+            let startURL = (remember && !savedLast.isEmpty)
+                ? savedLast
+                : (settingsStore?.homeURL ?? "https://m.baozimh.com")
             loadInput(startURL)
         }
 
@@ -125,14 +139,29 @@ final class BrowserViewModel: NSObject, ObservableObject {
                 if let u = view.url?.absoluteString, !u.isEmpty {
                     self?.currentURLString = u
                     self?.addressText = u
+                    if u.hasPrefix("http") {
+                        self?.settingsStore?.lastVisitedURL = u
+                    }
                 }
             }
         })
     }
 
+    func showToast(_ text: String) {
+        toastMessage = text
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if self?.toastMessage == text {
+                self?.toastMessage = nil
+            }
+        }
+    }
+
     func loadInput(_ rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        stopAutoPilot()
 
         let targetURL: URL?
         if let direct = URL(string: trimmed), let scheme = direct.scheme,
@@ -154,11 +183,13 @@ final class BrowserViewModel: NSObject, ObservableObject {
     }
 
     func goBack() {
+        stopAutoPilot()
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
         webView?.goBack()
     }
 
     func goForward() {
+        stopAutoPilot()
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
         webView?.goForward()
     }
@@ -178,6 +209,38 @@ final class BrowserViewModel: NSObject, ObservableObject {
     func toggleZapAdMode() {
         zapAdMode.toggle()
         syncJSConfig()
+    }
+
+    // MARK: - Bật / Tắt Tự động Cuộn -> Tự Dịch -> Tự Lưu
+
+    func toggleAutoPilot() {
+        if isAutoPilotRunning {
+            stopAutoPilot()
+            showToast("Đã dừng chế độ Tự cuộn & Lưu.")
+        } else {
+            startAutoPilot()
+        }
+    }
+
+    func startAutoPilot() {
+        isAutoPilotRunning = true
+        overlaysVisible = true
+        settingsStore?.autoTranslateOnScroll = true
+        syncJSConfig()
+        autoPilotStatusText = "Đang bắt đầu tự cuộn & dịch..."
+        webView?.evaluateJavaScript(
+            "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+            completionHandler: nil
+        )
+    }
+
+    func stopAutoPilot() {
+        isAutoPilotRunning = false
+        autoPilotStatusText = nil
+        webView?.evaluateJavaScript(
+            "window.__ComicTrans && window.__ComicTrans.stopAutoPilot();",
+            completionHandler: nil
+        )
     }
 
     func syncJSConfig() {
@@ -236,7 +299,9 @@ final class BrowserViewModel: NSObject, ObservableObject {
         )
     }
 
-    func collectChapterImagesForOffline() async -> (title: String, pageURL: String, images: [String])? {
+    // MARK: - Thu thập trang ảnh + bản dịch Tiếng Việt & Lưu vào Kho Offline
+
+    func collectChapterPagesForOffline() async -> (title: String, pageURL: String, items: [CollectedWebPageItem])? {
         guard let wv = webView else { return nil }
         let script = "window.__ComicTrans ? window.__ComicTrans.collectChapterImages() : null;"
         let rawResult: Any? = await withCheckedContinuation { continuation in
@@ -245,16 +310,88 @@ final class BrowserViewModel: NSObject, ObservableObject {
             }
         }
         guard let dict = rawResult as? [String: Any],
-              let images = dict["images"] as? [String],
-              !images.isEmpty else {
+              let rawPages = dict["pages"] as? [[String: Any]],
+              !rawPages.isEmpty else {
             return nil
         }
+
+        var collected: [CollectedWebPageItem] = []
+        collected.reserveCapacity(rawPages.count)
+
+        for entry in rawPages {
+            guard let urlStr = entry["url"] as? String, !urlStr.isEmpty else { continue }
+            let dataUrl = entry["dataUrl"] as? String
+
+            var decodedBubbles: [TranslatedBubble]? = nil
+            if let rawBubbles = entry["bubbles"] as? [[String: Any]] {
+                if let jsonData = try? JSONSerialization.data(withJSONObject: rawBubbles),
+                   let parsed = try? JSONDecoder().decode([TranslatedBubble].self, from: jsonData) {
+                    decodedBubbles = parsed
+                }
+            }
+
+            collected.append(
+                CollectedWebPageItem(
+                    imageURL: urlStr,
+                    dataURL: dataUrl,
+                    preTranslatedBubbles: decodedBubbles
+                )
+            )
+        }
+
+        guard !collected.isEmpty else { return nil }
         let title = (dict["title"] as? String) ?? pageTitle
         let pageURL = (dict["pageUrl"] as? String) ?? currentURLString
-        return (title, pageURL, images)
+        return (title, pageURL, collected)
     }
 
-    // MARK: - So sánh tên miền gốc (Root Domain) để khóa chặt không cho trang truyện tự nhảy sang web quảng cáo khác
+    func saveCurrentChapterToOfflineLibrary(isAutoTriggered: Bool) async {
+        guard !isSavingChapter, let store = libraryStore else { return }
+        isSavingChapter = true
+        defer { isSavingChapter = false }
+
+        guard let collected = await collectChapterPagesForOffline() else {
+            if !isAutoTriggered {
+                showToast("Chưa thấy ảnh truyện trên trang. Hãy bấm 'Cuộn & Lưu' để tải hết trang.")
+            }
+            return
+        }
+
+        let normURL = collected.pageURL.components(separatedBy: "#").first ?? collected.pageURL
+        if isAutoTriggered && normURL == lastAutoSavedNormalizedURL {
+            return
+        }
+
+        do {
+            let saved = try await store.saveTranslatedChapter(
+                title: collected.title,
+                pageURL: collected.pageURL,
+                items: collected.items,
+                coordinator: translationCoordinator,
+                sourceLanguage: settingsStore?.sourceLanguage ?? .auto,
+                engineMode: settingsStore?.engineMode ?? .appleOfflineFirst
+            )
+            lastAutoSavedNormalizedURL = normURL
+            showToast("✅ Đã lưu \"\(saved.title)\" (\(saved.pages.count) trang đã dịch) vào Kho Offline!")
+        } catch {
+            if !isAutoTriggered {
+                showToast("Lỗi lưu chương: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func advanceToNextChapterIfAvailable() async -> Bool {
+        guard let wv = webView else { return false }
+        let script = "window.__ComicTrans ? window.__ComicTrans.clickNextChapter() : false;"
+        let raw: Any? = await withCheckedContinuation { continuation in
+            wv.evaluateJavaScript(script) { res, _ in
+                continuation.resume(returning: res)
+            }
+        }
+        return (raw as? Bool) ?? false
+    }
+
+    // MARK: - So sánh tên miền gốc (Root Domain)
 
     fileprivate static func rootDomain(of host: String) -> String {
         let parts = host.lowercased().split(separator: ".").map(String.init)
@@ -281,7 +418,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     }
 }
 
-// MARK: - WKNavigationDelegate & WKUIDelegate (Khóa tên miền gốc chống mất trang đang đọc 100%)
+// MARK: - WKNavigationDelegate & WKUIDelegate
 
 extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
 
@@ -296,7 +433,6 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         }
 
         let scheme = (url.scheme ?? "").lowercased()
-        // Chặn mọi custom URL scheme tự gọi mở App khác (Shopee, Lazada, App Store...)
         if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
             blockedAdsCount += 1
             decisionHandler(.cancel)
@@ -319,7 +455,6 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         let targetHost = url.host?.lowercased() ?? ""
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
 
-        // 1. Đối với khung con (<iframe>): Chặn sạch mọi iframe bên thứ 3 (nơi chứa 99% banner & script quảng cáo)
         if !isMainFrame {
             if targetHost.isEmpty || currentHost.isEmpty {
                 decisionHandler(.allow)
@@ -334,8 +469,6 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
             return
         }
 
-        // 2. Đối với trang chính (Main Frame):
-        // Cho phép nếu người dùng vừa gõ địa chỉ / bấm Dấu trang / bấm Back-Forward / đang ở Google Tìm kiếm
         if Date() < allowNextCrossDomainLoadUntil ||
            currentHost.isEmpty ||
            targetHost.isEmpty ||
@@ -349,15 +482,12 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         let currentRoot = Self.rootDomain(of: currentHost)
         let targetRoot = Self.rootDomain(of: targetHost)
 
-        // KHÓA TÊN MIỀN GỐC: Đang đọc truyện ở web A mà trang tự động nhảy hoặc gài bẫy sang domain B -> HỦY NGAY LẬP TỨC!
-        // Giữ nguyên trang truyện đang đọc 100%, bất chấp bọn quảng cáo đổi tên miền mới mỗi ngày!
         if targetRoot != currentRoot {
             blockedAdsCount += 1
             decisionHandler(.cancel)
             return
         }
 
-        // Chặn luôn các đường dẫn redirect quảng cáo nội bộ kiểu /ads/click, /out?url=...
         let pathAndQuery = ((url.path) + "?" + (url.query ?? "")).lowercased()
         if pathAndQuery.contains("/popunder") || pathAndQuery.contains("/tabunder") ||
            pathAndQuery.contains("/ads/click") || pathAndQuery.contains("/banner/click") {
@@ -377,6 +507,18 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncJSConfig()
+        // Nếu đang ở chế độ Tự cuộn liên chương (Auto-Next Chapter), vừa sang chương mới là tự cuộn-dịch-lưu tiếp!
+        if isAutoPilotRunning {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard let self = self, self.isAutoPilotRunning else { return }
+                self.autoPilotStatusText = "Đã sang chương mới, đang tự cuộn & dịch..."
+                self.webView?.evaluateJavaScript(
+                    "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                    completionHandler: nil
+                )
+            }
+        }
     }
 
     func webView(
@@ -393,7 +535,6 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
             return nil
         }
 
-        // Nếu đang bật khiên chặn: chỉ cho phép mở link cùng trang truyện (và không trùng chính URL hiện tại - chống Tab-Under!)
         let currentHost = webView.url?.host?.lowercased() ?? ""
         let targetHost = targetURL.host?.lowercased() ?? ""
         if !currentHost.isEmpty && !targetHost.isEmpty &&
@@ -412,7 +553,7 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
     }
 }
 
-// MARK: - Nhận yêu cầu dịch từng ảnh từ JavaScript và trả tọa độ Tiếng Việt về WebView
+// MARK: - Nhận sự kiện từ JavaScript
 
 extension BrowserViewModel: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -422,24 +563,64 @@ extension BrowserViewModel: WKScriptMessageHandler {
             return
         }
 
-        if msgType == "stats" {
+        switch msgType {
+        case "stats":
             translatedCount = (body["doneCount"] as? Int) ?? 0
             pendingCount = (body["pendingCount"] as? Int) ?? 0
             return
-        }
 
-        if msgType == "adBlocked" {
+        case "adBlocked":
             blockedAdsCount += 1
             return
-        }
 
-        if msgType == "zapExited" {
+        case "zapExited":
             zapAdMode = false
+            return
+
+        case "autoPilotProgress":
+            let pct = (body["percent"] as? Int) ?? 0
+            let done = (body["doneCount"] as? Int) ?? 0
+            let pend = (body["pendingCount"] as? Int) ?? 0
+            autoPilotStatusText = "Đang tự cuộn \(pct)% • Đã dịch \(done) ảnh (chờ \(pend))..."
+            return
+
+        case "autoPilotFinished":
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.autoPilotStatusText = "Đã cuộn & dịch xong 100%! Đang lưu chương Offline..."
+                await self.saveCurrentChapterToOfflineLibrary(isAutoTriggered: false)
+
+                let shouldGoNext = self.settingsStore?.autoPilotNextChapter ?? false
+                if self.isAutoPilotRunning && shouldGoNext {
+                    self.autoPilotStatusText = "Đang tìm nút chuyển sang Chương tiếp theo..."
+                    let moved = await self.advanceToNextChapterIfAvailable()
+                    if !moved {
+                        self.stopAutoPilot()
+                        self.showToast("🎉 Đã tự cuộn, dịch & lưu xong tới chương cuối cùng!")
+                    }
+                } else {
+                    self.stopAutoPilot()
+                }
+            }
+            return
+
+        case "manualChapterFinished":
+            // Khi nút "Tự lưu: BẬT" đang mở, người đọc tự vuốt hết chương cũng tự động lưu lại luôn!
+            if settingsStore?.autoSaveTranslatedChapter == true && !isAutoPilotRunning {
+                Task { @MainActor [weak self] in
+                    await self?.saveCurrentChapterToOfflineLibrary(isAutoTriggered: true)
+                }
+            }
+            return
+
+        case "translateImage":
+            break
+
+        default:
             return
         }
 
-        guard msgType == "translateImage",
-              let requestId = body["requestId"] as? String,
+        guard let requestId = body["requestId"] as? String,
               let imageKey = body["imageKey"] as? String else {
             return
         }
@@ -499,8 +680,6 @@ extension BrowserViewModel: WKScriptMessageHandler {
         wv.evaluateJavaScript(js, completionHandler: nil)
     }
 }
-
-// MARK: - SwiftUI Representable
 
 struct ComicWebViewRepresentable: UIViewRepresentable {
     @ObservedObject var viewModel: BrowserViewModel

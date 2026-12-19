@@ -81,10 +81,18 @@ struct SettingsScreen: View {
                     Text("Mẹo: Bạn cũng có thể vào Cài đặt của iPhone → Ứng dụng → Dịch thuật (Translate) → Ngôn ngữ đã tải về để tải sẵn Tiếng Việt, Trung, Hàn, Nhật, Anh.")
                 }
 
-                Section("Hiển thị & Trình duyệt") {
+                Section("Tự động Dịch & Tự động Lưu") {
                     Toggle("Tự động dịch đón đầu khi cuộn trang", isOn: $settings.autoTranslateOnScroll)
 
-                    Toggle("Chặn quảng cáo & Popup nhảy tab", isOn: Binding(
+                    Toggle("Tự động lưu chương vào Kho Offline khi dịch xong", isOn: $settings.autoSaveTranslatedChapter)
+
+                    Toggle("Tự qua chương kế tiếp khi bấm 'Cuộn & Lưu'", isOn: $settings.autoPilotNextChapter)
+
+                    Toggle("Nhớ trang truyện đang đọc dở khi mở lại App", isOn: $settings.rememberLastURL)
+                }
+
+                Section("Hiển thị & Trình duyệt") {
+                    Toggle("Chặn quảng cáo & Khóa nhảy trang", isOn: Binding(
                         get: { settings.adBlockEnabled },
                         set: { newVal in
                             settings.adBlockEnabled = newVal

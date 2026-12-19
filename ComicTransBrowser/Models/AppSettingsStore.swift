@@ -50,6 +50,16 @@ final class AppSettingsStore: ObservableObject {
         didSet { objectWillChange.send() }
     }
 
+    /// Nút Bật / Tắt Tự động lưu chương ngay khi dịch xong
+    @AppStorage("ct_auto_save_chapter") var autoSaveTranslatedChapter: Bool = false {
+        didSet { objectWillChange.send() }
+    }
+
+    /// Khi chạy "Tự cuộn & Lưu", có tự động bấm sang Chương tiếp theo để cày nhiều chương liên tiếp không
+    @AppStorage("ct_autopilot_next_chapter") var autoPilotNextChapter: Bool = false {
+        didSet { objectWillChange.send() }
+    }
+
     @AppStorage("ct_adblock_enabled") var adBlockEnabled: Bool = true {
         didSet { objectWillChange.send() }
     }
@@ -65,6 +75,12 @@ final class AppSettingsStore: ObservableObject {
     @AppStorage("ct_home_url") var homeURL: String = "https://m.baozimh.com" {
         didSet { objectWillChange.send() }
     }
+
+    @AppStorage("ct_remember_last_url") var rememberLastURL: Bool = true {
+        didSet { objectWillChange.send() }
+    }
+
+    @AppStorage("ct_last_visited_url") var lastVisitedURL: String = ""
 
     var sourceLanguage: ComicSourceLanguage {
         get { ComicSourceLanguage(rawValue: sourceLanguageRaw) ?? .auto }

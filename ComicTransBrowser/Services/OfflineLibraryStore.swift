@@ -1,6 +1,12 @@
 import Foundation
 import UIKit
 
+struct CollectedWebPageItem: Sendable {
+    let imageURL: String
+    let dataURL: String?
+    let preTranslatedBubbles: [TranslatedBubble]?
+}
+
 @MainActor
 final class OfflineLibraryStore: ObservableObject {
     @Published var bookmarks: [BookmarkItem] = []
@@ -30,7 +36,6 @@ final class OfflineLibraryStore: ObservableObject {
             self.bookmarks = decoded
             return
         }
-        // Gợi ý mặc định dễ tìm truyện Raw
         self.bookmarks = [
             BookmarkItem(title: "Google Tìm Truyện Raw", urlString: "https://www.google.com"),
             BookmarkItem(title: "Baozimh (Manhua Trung)", urlString: "https://m.baozimh.com"),
@@ -63,7 +68,7 @@ final class OfflineLibraryStore: ObservableObject {
         saveBookmarks()
     }
 
-    // MARK: - Chương truyện đã tải Offline
+    // MARK: - Chương truyện đã tải & dịch sẵn Offline
 
     private func loadChapters() {
         if let data = try? Data(contentsOf: chaptersIndexURL),
@@ -116,32 +121,69 @@ final class OfflineLibraryStore: ObservableObject {
         saveChaptersIndex()
     }
 
-    /// Tải toàn bộ ảnh của chương truyện đang mở trên Web về máy để đọc & dịch Offline 100%
-    func downloadChapter(title: String, pageURL: String, imageURLs: [String]) async throws -> OfflineChapter {
+    /// Lưu toàn bộ ảnh + BẢN DỊCH TIẾNG VIỆT của chương đang mở vào Kho Offline (tự dịch nốt trang nào chưa dịch!)
+    func saveTranslatedChapter(
+        title: String,
+        pageURL: String,
+        items: [CollectedWebPageItem],
+        coordinator: TranslationCoordinator?,
+        sourceLanguage: ComicSourceLanguage,
+        engineMode: TranslationEngineMode
+    ) async throws -> OfflineChapter {
+        let normalizedPageURL = pageURL.components(separatedBy: "#").first ?? pageURL
+
+        // Nếu chương này đã từng lưu trước đó thì xóa thư mục cũ để cập nhật bản mới nhất (tránh lưu trùng)
+        if let existingIdx = chapters.firstIndex(where: {
+            ($0.sourceURL.components(separatedBy: "#").first ?? $0.sourceURL) == normalizedPageURL && !normalizedPageURL.isEmpty
+        }) {
+            let oldFolder = chaptersRootDir.appendingPathComponent(chapters[existingIdx].folderName, isDirectory: true)
+            try? FileManager.default.removeItem(at: oldFolder)
+            chapters.remove(at: existingIdx)
+        }
+
         let chapterID = UUID()
         let folderName = chapterID.uuidString
         let folderURL = chaptersRootDir.appendingPathComponent(folderName, isDirectory: true)
         try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
         var savedPages: [OfflineChapterPage] = []
-        let total = imageURLs.count
+        let total = items.count
 
-        for (index, imgURLStr) in imageURLs.enumerated() {
-            downloadStatusText = "Đang lưu \(index + 1)/\(total) ảnh..."
+        for (index, item) in items.enumerated() {
+            downloadStatusText = "Đang lưu & đóng gói bản dịch \(index + 1)/\(total)..."
             do {
-                let data = try await ImageFetcher.shared.fetchRawImageData(
-                    imageURLString: imgURLStr,
+                let uiImage = try await ImageFetcher.shared.fetchImage(
+                    dataURLOrNil: item.dataURL,
+                    imageURLString: item.imageURL,
                     pageURLString: pageURL
                 )
+                guard let jpgData = uiImage.jpegData(compressionQuality: 0.90) ?? uiImage.pngData() else {
+                    continue
+                }
+
+                // Nếu trang ảnh đã dịch trên web rồi thì lấy luôn bản dịch đó; nếu chưa thì dịch bổ sung ngay lúc lưu!
+                var finalBubbles = item.preTranslatedBubbles
+                if finalBubbles == nil, let coord = coordinator {
+                    let outcome = await coord.processComicImage(
+                        uiImage,
+                        imageKey: item.imageURL.isEmpty ? "save_\(chapterID)_\(index)" : item.imageURL,
+                        sourceLanguage: sourceLanguage,
+                        engineMode: engineMode
+                    )
+                    if outcome.error == nil {
+                        finalBubbles = outcome.bubbles
+                    }
+                }
+
                 let fileName = String(format: "page_%03d.jpg", index + 1)
                 let dest = folderURL.appendingPathComponent(fileName)
-                try data.write(to: dest, options: .atomic)
+                try jpgData.write(to: dest, options: .atomic)
                 savedPages.append(
                     OfflineChapterPage(
                         id: "p_\(index + 1)",
                         index: index,
                         fileName: fileName,
-                        cachedBubbles: nil
+                        cachedBubbles: finalBubbles
                     )
                 )
             } catch {
@@ -156,19 +198,130 @@ final class OfflineLibraryStore: ObservableObject {
             throw NSError(
                 domain: "ComicTrans",
                 code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Không tải được ảnh truyện nào trên trang này. Hãy cuộn xuống để trang tải ảnh trước rồi bấm Lưu lại."]
+                userInfo: [NSLocalizedDescriptionKey: "Chưa lấy được ảnh truyện nào trên trang này. Hãy bấm 'Cuộn & Lưu' để trang tải hết ảnh rồi tự lưu."]
             )
         }
 
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let chapter = OfflineChapter(
             id: chapterID,
-            title: title.isEmpty ? "Chương đã lưu" : title,
-            sourceURL: pageURL,
+            title: cleanTitle.isEmpty ? "Chương đã dịch Offline" : cleanTitle,
+            sourceURL: normalizedPageURL,
             folderName: folderName,
             pages: savedPages
         )
         chapters.insert(chapter, at: 0)
         saveChaptersIndex()
         return chapter
+    }
+
+    /// Vẽ cứng chữ Tiếng Việt đè thẳng vào file ảnh để xuất ra Thư viện Ảnh (Photos) của iPhone
+    static func renderFlattenedImage(
+        baseImage: UIImage,
+        bubbles: [TranslatedBubble],
+        fontScale: Double
+    ) -> UIImage {
+        guard !bubbles.isEmpty else { return baseImage }
+        let size = CGSize(
+            width: baseImage.size.width * baseImage.scale,
+            height: baseImage.size.height * baseImage.scale
+        )
+        guard size.width >= 32, size.height >= 32 else { return baseImage }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            baseImage.draw(in: CGRect(origin: .zero, size: size))
+            let cg = ctx.cgContext
+
+            for b in bubbles where !b.translatedText.isEmpty {
+                let rect = CGRect(
+                    x: CGFloat(b.normX) * size.width,
+                    y: CGFloat(b.normY) * size.height,
+                    width: max(20, CGFloat(b.normW) * size.width),
+                    height: max(16, CGFloat(b.normH) * size.height)
+                )
+
+                let bgColor = uiColorFromHex(b.backgroundHex, alpha: 0.96)
+                let fgColor = uiColorFromHex(b.textHex, alpha: 1.0)
+
+                let path = UIBezierPath(roundedRect: rect, cornerRadius: min(10, rect.height * 0.18))
+                cg.setFillColor(bgColor.cgColor)
+                path.fill()
+
+                let insetRect = rect.insetBy(dx: 3, dy: 2)
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = .center
+                paragraph.lineBreakMode = .byWordWrapping
+
+                // Binary search cỡ chữ vừa khít khung ảnh gốc
+                var lo: CGFloat = 8.0
+                var hi: CGFloat = min(56.0, max(14.0, rect.height * 0.55)) * CGFloat(fontScale)
+                var best: CGFloat = lo
+
+                for _ in 0..<8 {
+                    let mid = (lo + hi) * 0.5
+                    let font = UIFont(name: "ChalkboardSE-Bold", size: mid) ?? UIFont.boldSystemFont(ofSize: mid)
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .paragraphStyle: paragraph
+                    ]
+                    let measured = (b.translatedText as NSString).boundingRect(
+                        with: CGSize(width: max(8, insetRect.width), height: .greatestFiniteMagnitude),
+                        options: [.usesLineFragmentOrigin, .usesFontLeading],
+                        attributes: attrs,
+                        context: nil
+                    )
+                    if measured.height <= insetRect.height + 1 && measured.width <= insetRect.width + 1 {
+                        best = mid
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+
+                let finalFont = UIFont(name: "ChalkboardSE-Bold", size: best) ?? UIFont.boldSystemFont(ofSize: best)
+                let drawAttrs: [NSAttributedString.Key: Any] = [
+                    .font: finalFont,
+                    .foregroundColor: fgColor,
+                    .paragraphStyle: paragraph
+                ]
+                let finalMeasured = (b.translatedText as NSString).boundingRect(
+                    with: CGSize(width: max(8, insetRect.width), height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: drawAttrs,
+                    context: nil
+                )
+                let drawY = insetRect.minY + max(0, (insetRect.height - finalMeasured.height) * 0.5)
+                let drawRect = CGRect(
+                    x: insetRect.minX,
+                    y: drawY,
+                    width: insetRect.width,
+                    height: min(insetRect.height, finalMeasured.height + 2)
+                )
+                (b.translatedText as NSString).draw(
+                    with: drawRect,
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: drawAttrs,
+                    context: nil
+                )
+            }
+        }
+    }
+
+    private static func uiColorFromHex(_ hex: String, alpha: CGFloat) -> UIColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&int)
+        if cleaned.count == 6 {
+            let r = CGFloat((int >> 16) & 0xFF) / 255.0
+            let g = CGFloat((int >> 8) & 0xFF) / 255.0
+            let b = CGFloat(int & 0xFF) / 255.0
+            return UIColor(red: r, green: g, blue: b, alpha: alpha)
+        }
+        return UIColor(white: 1.0, alpha: alpha)
     }
 }

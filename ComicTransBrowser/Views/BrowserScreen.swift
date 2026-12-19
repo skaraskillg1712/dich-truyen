@@ -8,7 +8,6 @@ struct BrowserScreen: View {
 
     @State private var showBookmarksSheet = false
     @State private var showFontSheet = false
-    @State private var alertMessage: String? = nil
     @FocusState private var isAddressFocused: Bool
 
     var body: some View {
@@ -21,31 +20,12 @@ struct BrowserScreen: View {
                     .tint(.accentColor)
             }
 
-            if let dlStatus = libraryStore.downloadStatusText {
-                statusBanner(text: dlStatus, color: .blue)
-            } else if let banner = translationCoordinator.lastStatusBanner {
-                HStack(spacing: 8) {
-                    Text(banner)
-                        .font(.caption)
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        translationCoordinator.lastStatusBanner = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.white.opacity(0.85))
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.92))
-            }
+            liveNotificationBars
 
             ComicWebViewRepresentable(viewModel: viewModel)
                 .edgesIgnoringSafeArea(.horizontal)
 
-            bottomComicToolbar
+            bottomComicControlDock
         }
         .sheet(isPresented: $showBookmarksSheet) {
             BookmarksSheetView(
@@ -57,17 +37,9 @@ struct BrowserScreen: View {
                 }
             )
         }
-        .alert("Thông báo", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("Đóng", role: .cancel) { alertMessage = nil }
-        } message: {
-            Text(alertMessage ?? "")
-        }
         .sheet(isPresented: $showFontSheet) {
             FontQuickSettingsSheet(viewModel: viewModel)
-                .presentationDetents([.height(290)])
+                .presentationDetents([.height(295)])
         }
         .onChange(of: settings.autoTranslateOnScroll) { _ in
             viewModel.syncJSConfig()
@@ -83,7 +55,87 @@ struct BrowserScreen: View {
         }
     }
 
-    // MARK: - Thanh địa chỉ Web
+    // MARK: - Dải thông báo tiến độ Tự cuộn / Đang lưu / Đã lưu thành công
+
+    @ViewBuilder
+    private var liveNotificationBars: some View {
+        if viewModel.isAutoPilotRunning, let autoText = viewModel.autoPilotStatusText {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(0.75)
+                Text(autoText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    viewModel.stopAutoPilot()
+                } label: {
+                    Text("Dừng")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.22))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.indigo.opacity(0.94))
+        } else if let dlStatus = libraryStore.downloadStatusText {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(0.75)
+                Text(dlStatus)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.blue.opacity(0.93))
+        } else if let toast = viewModel.toastMessage {
+            HStack(spacing: 8) {
+                Text(toast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                Spacer()
+                Button {
+                    viewModel.toastMessage = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.white.opacity(0.85))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.green.opacity(0.92))
+        } else if let banner = translationCoordinator.lastStatusBanner {
+            HStack(spacing: 8) {
+                Text(banner)
+                    .font(.caption)
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                Spacer()
+                Button {
+                    translationCoordinator.lastStatusBanner = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.white.opacity(0.85))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.92))
+        }
+    }
+
+    // MARK: - Thanh địa chỉ Web trên cùng
 
     private var topAddressBar: some View {
         HStack(spacing: 8) {
@@ -92,7 +144,7 @@ struct BrowserScreen: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 30, height: 34)
+                    .frame(width: 28, height: 34)
             }
             .disabled(!viewModel.canGoBack)
 
@@ -101,7 +153,7 @@ struct BrowserScreen: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 28, height: 34)
+                    .frame(width: 26, height: 34)
             }
             .disabled(!viewModel.canGoForward)
 
@@ -150,168 +202,248 @@ struct BrowserScreen: View {
             } label: {
                 Image(systemName: "book.fill")
                     .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 32, height: 34)
+                    .frame(width: 30, height: 34)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(.systemBackground))
+    }
+
+    // MARK: - Cụm điều khiển 2 tầng dưới đáy: Rõ ràng từng công tắc Bật/Tắt Tự dịch, Tự lưu, Tự cuộn & Lưu
+
+    private var bottomComicControlDock: some View {
+        VStack(spacing: 6) {
+            // HÀNG 1: 3 Công tắc Bật / Tắt trực quan ngay trên màn hình
+            HStack(spacing: 6) {
+                // 1. Bật / Tắt Tự dịch khi cuộn
+                Button {
+                    settings.autoTranslateOnScroll.toggle()
+                    viewModel.syncJSConfig()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: settings.autoTranslateOnScroll ? "bolt.fill" : "bolt.slash")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(settings.autoTranslateOnScroll ? "Tự dịch: BẬT" : "Tự dịch: TẮT")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(settings.autoTranslateOnScroll ? Color.blue : Color(.secondarySystemBackground))
+                    .foregroundColor(settings.autoTranslateOnScroll ? .white : .secondary)
+                    .clipShape(Capsule())
+                }
+
+                // 2. Nút Bật / Tắt Tự động Lưu chương khi dịch xong
+                Button {
+                    settings.autoSaveTranslatedChapter.toggle()
+                    viewModel.showToast(
+                        settings.autoSaveTranslatedChapter
+                            ? "💾 Đã BẬT Tự lưu: Đọc/dịch hết chương sẽ tự động lưu vào Kho Offline!"
+                            : "Đã TẮT Tự động lưu chương."
+                    )
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: settings.autoSaveTranslatedChapter ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(settings.autoSaveTranslatedChapter ? "Tự lưu: BẬT" : "Tự lưu: TẮT")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(settings.autoSaveTranslatedChapter ? Color.green : Color(.secondarySystemBackground))
+                    .foregroundColor(settings.autoSaveTranslatedChapter ? .white : .secondary)
+                    .clipShape(Capsule())
+                }
+
+                // 3. Nút Bật / Tắt Tự Cuộn -> Tự Dịch -> Tự Lưu lại
+                Button {
+                    viewModel.toggleAutoPilot()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: viewModel.isAutoPilotRunning ? "stop.fill" : "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(viewModel.isAutoPilotRunning ? "Dừng cuộn" : "Cuộn & Lưu")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(viewModel.isAutoPilotRunning ? Color.red : Color.indigo)
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
+                }
+            }
+
+            // HÀNG 2: Ngôn ngữ, Dịch ngay/Dịch lại, Font chữ Aa, Khiên chặn QC, Ẩn/Hiện chữ & Lưu ngay
+            HStack(spacing: 8) {
+                Menu {
+                    Picker("Ngôn ngữ truyện", selection: Binding(
+                        get: { settings.sourceLanguage },
+                        set: { newLang in
+                            settings.sourceLanguage = newLang
+                            viewModel.retranslateEntirePage()
+                        }
+                    )) {
+                        ForEach(ComicSourceLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("\(settings.sourceLanguage.shortBadge)→VI")
+                            .font(.caption.weight(.bold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.14))
+                    .foregroundColor(.accentColor)
+                    .clipShape(Capsule())
+                }
+
+                Button {
+                    viewModel.translateVisibleNow()
+                } label: {
+                    HStack(spacing: 4) {
+                        if viewModel.pendingCount > 0 || translationCoordinator.activeJobsCount > 0 {
+                            ProgressView()
+                                .scaleEffect(0.68)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.caption2.weight(.bold))
+                        }
+                        Text(statusButtonTitle)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor)
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
+                }
+                .contextMenu {
+                    Button {
+                        viewModel.retranslateEntirePage()
+                    } label: {
+                        Label("Quét & Dịch lại toàn trang", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                // Dịch lại nhanh 1 chạm
+                Button {
+                    viewModel.retranslateEntirePage()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .frame(width: 31, height: 31)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundColor(.primary)
+                        .clipShape(Circle())
+                }
+
+                // Chỉnh Font & Cỡ chữ (Aa)
+                Button {
+                    showFontSheet = true
+                } label: {
+                    Image(systemName: "textformat.size")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .frame(width: 31, height: 31)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundColor(.primary)
+                        .clipShape(Circle())
+                }
+
+                // Khiên chặn Quảng cáo & Chạm ẩn banner
+                Menu {
+                    Toggle("Khóa nhảy trang & Chặn quảng cáo", isOn: Binding(
+                        get: { settings.adBlockEnabled },
+                        set: { newVal in
+                            settings.adBlockEnabled = newVal
+                            viewModel.refreshAdBlocker(enabled: newVal)
+                            viewModel.syncJSConfig()
+                        }
+                    ))
+
+                    Button {
+                        viewModel.toggleZapAdMode()
+                    } label: {
+                        Label(
+                            viewModel.zapAdMode ? "Thoát chế độ chạm ẩn QC" : "Chạm tay ẩn banner quảng cáo",
+                            systemImage: "hand.tap.fill"
+                        )
+                    }
+
+                    Button(role: .destructive) {
+                        viewModel.clearZappedAdsOnCurrentSite()
+                    } label: {
+                        Label("Khôi phục các mục đã bấm ẩn", systemImage: "arrow.uturn.backward")
+                    }
+                } label: {
+                    Image(systemName: viewModel.zapAdMode ? "hand.tap.fill" : (settings.adBlockEnabled ? "shield.fill" : "shield.slash"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 31, height: 31)
+                        .background(
+                            viewModel.zapAdMode
+                                ? Color.red.opacity(0.2)
+                                : (settings.adBlockEnabled ? Color.teal.opacity(0.18) : Color(.secondarySystemBackground))
+                        )
+                        .foregroundColor(
+                            viewModel.zapAdMode
+                                ? .red
+                                : (settings.adBlockEnabled ? .teal : .secondary)
+                        )
+                        .clipShape(Circle())
+                }
+
+                // Ẩn / Hiện bản dịch Tiếng Việt
+                Button {
+                    viewModel.toggleOverlays()
+                } label: {
+                    Image(systemName: viewModel.overlaysVisible ? "eye.fill" : "eye.slash")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 31, height: 31)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundColor(viewModel.overlaysVisible ? .primary : .secondary)
+                        .clipShape(Circle())
+                }
+
+                // Menu Lưu ngay & Tùy chọn Tự qua chương sau
+                Menu {
+                    Button {
+                        Task { await viewModel.saveCurrentChapterToOfflineLibrary(isAutoTriggered: false) }
+                    } label: {
+                        Label("Lưu ngay chương hiện tại vào Kho Offline", systemImage: "square.and.arrow.down.fill")
+                    }
+
+                    Button {
+                        viewModel.startAutoPilot()
+                    } label: {
+                        Label("Bắt đầu Tự cuộn → Dịch hết → Lưu lại", systemImage: "play.circle.fill")
+                    }
+
+                    Divider()
+
+                    Toggle("Tự qua chương kế tiếp khi Cuộn & Lưu", isOn: $settings.autoPilotNextChapter)
+                } label: {
+                    Image(systemName: "arrow.down.to.line.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 31, height: 31)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundColor(.accentColor)
+                        .clipShape(Circle())
+                }
+                .disabled(viewModel.isSavingChapter)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color(.systemBackground))
-    }
-
-    // MARK: - Thanh công cụ Dịch Truyện chuyên dụng dưới đáy
-
-    private var bottomComicToolbar: some View {
-        HStack(spacing: 10) {
-            // 1. Chọn ngôn ngữ gốc của truyện
-            Menu {
-                Picker("Ngôn ngữ truyện", selection: Binding(
-                    get: { settings.sourceLanguage },
-                    set: { newLang in
-                        settings.sourceLanguage = newLang
-                        viewModel.retranslateEntirePage()
-                    }
-                )) {
-                    ForEach(ComicSourceLanguage.allCases) { lang in
-                        Text(lang.displayName).tag(lang)
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "character.bubble.fill")
-                        .font(.caption)
-                    Text("\(settings.sourceLanguage.shortBadge)→VI")
-                        .font(.caption.weight(.bold))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(Color.accentColor.opacity(0.14))
-                .foregroundColor(.accentColor)
-                .clipShape(Capsule())
-            }
-
-            // 2. Nút Dịch Ngay / Dịch Lại
-            Button {
-                viewModel.translateVisibleNow()
-            } label: {
-                HStack(spacing: 5) {
-                    if viewModel.pendingCount > 0 || translationCoordinator.activeJobsCount > 0 {
-                        ProgressView()
-                            .scaleEffect(0.72)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.caption.weight(.bold))
-                    }
-                    Text(statusButtonTitle)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(Color.accentColor)
-                .foregroundColor(.white)
-                .clipShape(Capsule())
-            }
-            .contextMenu {
-                Button {
-                    viewModel.retranslateEntirePage()
-                } label: {
-                    Label("Quét & Dịch lại toàn trang", systemImage: "arrow.triangle.2.circlepath")
-                }
-
-                Toggle("Tự động dịch khi cuộn", isOn: $settings.autoTranslateOnScroll)
-
-                Toggle("Chặn QC & Tự mở tab mới", isOn: Binding(
-                    get: { settings.adBlockEnabled },
-                    set: { newVal in
-                        settings.adBlockEnabled = newVal
-                        viewModel.refreshAdBlocker(enabled: newVal)
-                    }
-                ))
-            }
-
-            Spacer(minLength: 2)
-
-            // 3. Chỉnh nhanh Font & Cỡ chữ (Aa)
-            Button {
-                showFontSheet = true
-            } label: {
-                Image(systemName: "textformat.size")
-                    .font(.system(size: 14, weight: .bold))
-                    .frame(width: 32, height: 32)
-                    .background(Color(.secondarySystemBackground))
-                    .foregroundColor(.primary)
-                    .clipShape(Circle())
-            }
-
-            // 4. Bật / Tắt Chặn Quảng Cáo & Khóa Nhảy Trang + Chạm ẩn QC thủ công
-            Menu {
-                Toggle("Khóa nhảy trang & Chặn quảng cáo", isOn: Binding(
-                    get: { settings.adBlockEnabled },
-                    set: { newVal in
-                        settings.adBlockEnabled = newVal
-                        viewModel.refreshAdBlocker(enabled: newVal)
-                        viewModel.syncJSConfig()
-                    }
-                ))
-
-                Button {
-                    viewModel.toggleZapAdMode()
-                } label: {
-                    Label(
-                        viewModel.zapAdMode ? "Thoát chế độ chạm ẩn QC" : "Chạm tay ẩn banner quảng cáo",
-                        systemImage: "hand.tap.fill"
-                    )
-                }
-
-                Button(role: .destructive) {
-                    viewModel.clearZappedAdsOnCurrentSite()
-                } label: {
-                    Label("Khôi phục các mục đã bấm ẩn", systemImage: "arrow.uturn.backward")
-                }
-            } label: {
-                Image(systemName: viewModel.zapAdMode ? "hand.tap.fill" : (settings.adBlockEnabled ? "shield.fill" : "shield.slash"))
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 32, height: 32)
-                    .background(
-                        viewModel.zapAdMode
-                            ? Color.red.opacity(0.2)
-                            : (settings.adBlockEnabled ? Color.teal.opacity(0.18) : Color(.secondarySystemBackground))
-                    )
-                    .foregroundColor(
-                        viewModel.zapAdMode
-                            ? .red
-                            : (settings.adBlockEnabled ? .teal : .secondary)
-                    )
-                    .clipShape(Circle())
-            }
-
-            // 5. Ẩn / Hiện bản dịch đè lên truyện
-            Button {
-                viewModel.toggleOverlays()
-            } label: {
-                Image(systemName: viewModel.overlaysVisible ? "eye.fill" : "eye.slash")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 34, height: 32)
-                    .background(Color(.secondarySystemBackground))
-                    .foregroundColor(viewModel.overlaysVisible ? .primary : .secondary)
-                    .clipShape(Circle())
-            }
-
-            // 4. Lưu toàn bộ chương về máy đọc Offline 100%
-            Button {
-                saveCurrentChapterOffline()
-            } label: {
-                Image(systemName: "arrow.down.to.line.circle.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 34, height: 32)
-                    .background(Color(.secondarySystemBackground))
-                    .foregroundColor(.accentColor)
-                    .clipShape(Circle())
-            }
-            .disabled(viewModel.isSavingChapter)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
         .background(Color(.systemBackground))
         .overlay(Divider(), alignment: .top)
     }
@@ -319,49 +451,12 @@ struct BrowserScreen: View {
     private var statusButtonTitle: String {
         let jobs = max(viewModel.pendingCount, translationCoordinator.activeJobsCount)
         if jobs > 0 {
-            return "Đang dịch (\(jobs))"
+            return "Dịch (\(jobs))"
         }
         if viewModel.translatedCount > 0 {
             return "Đã dịch \(viewModel.translatedCount)"
         }
-        return "Dịch trang"
-    }
-
-    private func statusBanner(text: String, color: Color) -> some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .tint(.white)
-                .scaleEffect(0.75)
-            Text(text)
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.white)
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(color.opacity(0.92))
-    }
-
-    private func saveCurrentChapterOffline() {
-        guard !viewModel.isSavingChapter else { return }
-        viewModel.isSavingChapter = true
-        Task {
-            defer { viewModel.isSavingChapter = false }
-            guard let collected = await viewModel.collectChapterImagesForOffline() else {
-                alertMessage = "Không tìm thấy ảnh truyện nào trên trang hiện tại. Hãy đợi trang tải xong rồi thử lại."
-                return
-            }
-            do {
-                let saved = try await libraryStore.downloadChapter(
-                    title: collected.title,
-                    pageURL: collected.pageURL,
-                    imageURLs: collected.images
-                )
-                alertMessage = "Đã lưu \"\(saved.title)\" (\(saved.pages.count) trang) vào tab Kho Offline! Bạn có thể tắt mạng và mở đọc dịch Offline bất cứ lúc nào."
-            } catch {
-                alertMessage = error.localizedDescription
-            }
-        }
+        return "Dịch"
     }
 }
 
@@ -419,7 +514,7 @@ struct BookmarksSheetView: View {
     }
 }
 
-// MARK: - Bảng chỉnh nhanh Font chữ, Cỡ chữ & Trần chữ to nhất ngay khi đang đọc
+// MARK: - Bảng chỉnh nhanh Font chữ, Cỡ chữ & Trần chữ to nhất
 
 struct FontQuickSettingsSheet: View {
     @ObservedObject var viewModel: BrowserViewModel

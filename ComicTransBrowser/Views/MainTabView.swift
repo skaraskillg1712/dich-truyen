@@ -20,6 +20,7 @@ struct MainTabView: View {
                 .tabItem {
                     Label("Kho Offline", systemImage: "arrow.down.doc.fill")
                 }
+                .badge(libraryStore.chapters.count)
                 .tag(1)
 
             LocalPhotoTranslatorView()
@@ -42,7 +43,11 @@ struct MainTabView: View {
             #endif
         }
         .onAppear {
-            browserVM.attach(coordinator: translationCoordinator, settings: settings)
+            browserVM.attach(
+                coordinator: translationCoordinator,
+                settings: settings,
+                library: libraryStore
+            )
         }
     }
 }
