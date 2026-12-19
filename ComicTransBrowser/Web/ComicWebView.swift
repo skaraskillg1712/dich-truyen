@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import WebKit
 
 private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
@@ -32,9 +33,10 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @Published var lastEngineLabel: String = "Offline"
     @Published var isSavingChapter: Bool = false
 
-    /// Trạng thái chế độ Tự động Cuộn -> Tự Dịch -> Tự Lưu
+    /// Trạng thái chế độ Rảnh Tay: Tự Cuộn & Tự Lật Trang -> Dịch -> Gom Lưu Vào 1 Bộ
     @Published var isAutoPilotRunning: Bool = false
     @Published var autoPilotStatusText: String? = nil
+    @Published var sessionTotalSavedPages: Int = 0
     @Published var toastMessage: String? = nil
 
     fileprivate(set) var webView: WKWebView?
@@ -46,6 +48,13 @@ final class BrowserViewModel: NSObject, ObservableObject {
     private var hasLoadedInitialPage = false
     private var allowNextCrossDomainLoadUntil: Date = .distantPast
     private var lastAutoSavedNormalizedURL: String = ""
+
+    // Bộ nhớ phiên cày rảnh tay (gom nhiều trang lật liên tiếp vào chung 1 OfflineChapter)
+    private var activeSessionChapterID: UUID? = nil
+    private var sessionSavedImageURLs: Set<String> = []
+    private var sessionVisitedPageURLs: Set<String> = []
+    private var consecutiveStallSteps: Int = 0
+    private var autoPilotGeneration: Int = 0
 
     func attach(
         coordinator: TranslationCoordinator,
@@ -150,7 +159,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
     func showToast(_ text: String) {
         toastMessage = text
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: 4_200_000_000)
             if self?.toastMessage == text {
                 self?.toastMessage = nil
             }
@@ -211,23 +220,38 @@ final class BrowserViewModel: NSObject, ObservableObject {
         syncJSConfig()
     }
 
-    // MARK: - Bật / Tắt Tự động Cuộn -> Tự Dịch -> Tự Lưu
+    // MARK: - Bật / Tắt Chế độ Rảnh Tay: Tự Cuộn & Tự Sang Trang -> Dịch -> Gom Lưu
 
     func toggleAutoPilot() {
         if isAutoPilotRunning {
+            let saved = sessionTotalSavedPages
             stopAutoPilot()
-            showToast("Đã dừng chế độ Tự cuộn & Lưu.")
+            if saved > 0 {
+                showToast("✅ Đã dừng. Toàn bộ \(saved) trang đã dịch nằm sẵn trong Kho Offline!")
+            } else {
+                showToast("Đã dừng chế độ Tự cày & Lưu.")
+            }
         } else {
             startAutoPilot()
         }
     }
 
     func startAutoPilot() {
+        autoPilotGeneration += 1
         isAutoPilotRunning = true
+        // Giữ màn hình iPhone không tự tắt khóa máy khi người dùng đang bận tay để máy tự cày!
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        activeSessionChapterID = nil
+        sessionSavedImageURLs.removeAll()
+        sessionVisitedPageURLs.removeAll()
+        sessionTotalSavedPages = 0
+        consecutiveStallSteps = 0
+
         overlaysVisible = true
         settingsStore?.autoTranslateOnScroll = true
         syncJSConfig()
-        autoPilotStatusText = "Đang bắt đầu tự cuộn & dịch..."
+        autoPilotStatusText = "Đang tự cuộn & dịch trang đầu tiên..."
         webView?.evaluateJavaScript(
             "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
             completionHandler: nil
@@ -235,8 +259,16 @@ final class BrowserViewModel: NSObject, ObservableObject {
     }
 
     func stopAutoPilot() {
+        autoPilotGeneration += 1
         isAutoPilotRunning = false
         autoPilotStatusText = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+
+        if let chapID = activeSessionChapterID {
+            libraryStore?.removeChapterIfEmpty(chapterID: chapID)
+        }
+        activeSessionChapterID = nil
+
         webView?.evaluateJavaScript(
             "window.__ComicTrans && window.__ComicTrans.stopAutoPilot();",
             completionHandler: nil
@@ -352,7 +384,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
 
         guard let collected = await collectChapterPagesForOffline() else {
             if !isAutoTriggered {
-                showToast("Chưa thấy ảnh truyện trên trang. Hãy bấm 'Cuộn & Lưu' để tải hết trang.")
+                showToast("Chưa thấy ảnh truyện trên trang. Hãy bấm 'Tự cày & Lưu' để máy tự tải & dịch.")
             }
             return
         }
@@ -372,7 +404,7 @@ final class BrowserViewModel: NSObject, ObservableObject {
                 engineMode: settingsStore?.engineMode ?? .appleOfflineFirst
             )
             lastAutoSavedNormalizedURL = normURL
-            showToast("✅ Đã lưu \"\(saved.title)\" (\(saved.pages.count) trang đã dịch) vào Kho Offline!")
+            showToast("✅ Đã lưu \"\(saved.title)\" (\(saved.pages.count) trang Tiếng Việt) vào Kho Offline!")
         } catch {
             if !isAutoTriggered {
                 showToast("Lỗi lưu chương: \(error.localizedDescription)")
@@ -380,15 +412,137 @@ final class BrowserViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func advanceToNextChapterIfAvailable() async -> Bool {
-        guard let wv = webView else { return false }
-        let script = "window.__ComicTrans ? window.__ComicTrans.clickNextChapter() : false;"
+    // MARK: - Vòng lặp Cày Rảnh Tay: Lưu trang vừa dịch -> Tự bấm sang Ảnh mới / Trang mới
+
+    fileprivate func handleAutoPilotStepFinished() async {
+        guard isAutoPilotRunning, let store = libraryStore else { return }
+        let gen = autoPilotGeneration
+
+        var newlyAdded = 0
+
+        if let collected = await collectChapterPagesForOffline() {
+            let currentCleanURL = collected.pageURL.components(separatedBy: "#").first ?? collected.pageURL
+            sessionVisitedPageURLs.insert(currentCleanURL)
+
+            let freshItems = collected.items.filter { !sessionSavedImageURLs.contains($0.imageURL) }
+            if !freshItems.isEmpty {
+                if activeSessionChapterID == nil {
+                    if let created = try? store.createIncrementalChapterSession(
+                        title: collected.title,
+                        sourceURL: collected.pageURL
+                    ) {
+                        activeSessionChapterID = created.id
+                    }
+                }
+
+                if let chapID = activeSessionChapterID {
+                    autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Đang đóng gói thêm \(freshItems.count) trang..."
+                    let added = await store.appendPagesToSessionChapter(
+                        chapterID: chapID,
+                        pageURL: collected.pageURL,
+                        items: freshItems,
+                        coordinator: translationCoordinator,
+                        sourceLanguage: settingsStore?.sourceLanguage ?? .auto,
+                        engineMode: settingsStore?.engineMode ?? .appleOfflineFirst
+                    )
+                    for it in freshItems {
+                        sessionSavedImageURLs.insert(it.imageURL)
+                    }
+                    newlyAdded = added
+                    sessionTotalSavedPages += added
+                }
+            }
+        }
+
+        guard isAutoPilotRunning, gen == autoPilotGeneration else { return }
+
+        let maxPages = max(10, settingsStore?.autoPilotMaxPages ?? 150)
+        if sessionTotalSavedPages >= maxPages {
+            let total = sessionTotalSavedPages
+            stopAutoPilot()
+            showToast("🎉 Đã tự dịch & lưu đủ \(total) trang vào Kho Offline!")
+            return
+        }
+
+        let shouldAdvance = settingsStore?.autoPilotNextChapter ?? true
+        if !shouldAdvance {
+            let total = sessionTotalSavedPages
+            stopAutoPilot()
+            showToast("✅ Đã dịch & lưu xong trang hiện tại (\(total) ảnh) vào Kho Offline!")
+            return
+        }
+
+        if newlyAdded == 0 {
+            consecutiveStallSteps += 1
+        } else {
+            consecutiveStallSteps = 0
+        }
+
+        if consecutiveStallSteps >= 2 {
+            let total = sessionTotalSavedPages
+            stopAutoPilot()
+            showToast("🎉 Hoàn tất! Đã tự cày, dịch & lưu trọn bộ \(total) trang vào Kho Offline!")
+            return
+        }
+
+        // Bấm sang Ảnh mới / Trang tiếp theo
+        autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Đang tự chuyển sang ảnh/trang kế..."
+        let advanceOutcome = await requestJSAdvanceToNextPage()
+        guard isAutoPilotRunning, gen == autoPilotGeneration else { return }
+
+        switch advanceOutcome {
+        case "navigating":
+            // Trang web đang mở URL trang ảnh tiếp theo -> didFinish sẽ tự chạy tiếp.
+            // Đặt thêm đồng hồ bảo hiểm 5.5s phòng trường hợp web dùng History pushState (SPA không gọi didFinish)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 5_500_000_000)
+                guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
+                if !self.isLoading {
+                    self.webView?.evaluateJavaScript(
+                        "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                        completionHandler: nil
+                    )
+                }
+            }
+
+        case "clicked_in_page":
+            // Web đổi ảnh ngay tại chỗ (bấm vào ảnh đổi sang ảnh 2, 3...) -> đợi 1.2s cho ảnh mới nạp rồi quét tiếp!
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_250_000_000)
+                guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
+                self.webView?.evaluateJavaScript(
+                    "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
+                    completionHandler: nil
+                )
+            }
+
+        default:
+            let total = sessionTotalSavedPages
+            stopAutoPilot()
+            if total > 0 {
+                showToast("🎉 Đã tới trang cuối! Lưu trọn bộ \(total) trang Tiếng Việt trong Kho Offline.")
+            } else {
+                showToast("Không tìm thấy ảnh truyện hoặc trang kế tiếp.")
+            }
+        }
+    }
+
+    private func requestJSAdvanceToNextPage() async -> String {
+        guard let wv = webView else { return "no_next_found" }
+        let urlsArray = Array(sessionVisitedPageURLs)
+        let jsonData = (try? JSONSerialization.data(withJSONObject: urlsArray)) ?? Data("[]".utf8)
+        let jsonStr = String(data: jsonData, encoding: .utf8) ?? "[]"
+        let script = "window.__ComicTrans ? window.__ComicTrans.advanceToNextPageOrImage(\(jsonStr)) : null;"
+
         let raw: Any? = await withCheckedContinuation { continuation in
             wv.evaluateJavaScript(script) { res, _ in
                 continuation.resume(returning: res)
             }
         }
-        return (raw as? Bool) ?? false
+        if let dict = raw as? [String: Any], let status = dict["status"] as? String {
+            return status
+        }
+        return "no_next_found"
     }
 
     // MARK: - So sánh tên miền gốc (Root Domain)
@@ -507,12 +661,13 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncJSConfig()
-        // Nếu đang ở chế độ Tự cuộn liên chương (Auto-Next Chapter), vừa sang chương mới là tự cuộn-dịch-lưu tiếp!
+        // Nếu đang ở chế độ Rảnh Tay, vừa lật sang trang/ảnh mới là tự động quét, dịch và gom nối tiếp ngay!
         if isAutoPilotRunning {
+            let gen = autoPilotGeneration
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                guard let self = self, self.isAutoPilotRunning else { return }
-                self.autoPilotStatusText = "Đã sang chương mới, đang tự cuộn & dịch..."
+                try? await Task.sleep(nanoseconds: 750_000_000)
+                guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
+                self.autoPilotStatusText = "Đã lưu \(self.sessionTotalSavedPages) trang • Đang dịch trang mới..."
                 self.webView?.evaluateJavaScript(
                     "window.__ComicTrans && window.__ComicTrans.startAutoPilot();",
                     completionHandler: nil
@@ -581,31 +736,20 @@ extension BrowserViewModel: WKScriptMessageHandler {
             let pct = (body["percent"] as? Int) ?? 0
             let done = (body["doneCount"] as? Int) ?? 0
             let pend = (body["pendingCount"] as? Int) ?? 0
-            autoPilotStatusText = "Đang tự cuộn \(pct)% • Đã dịch \(done) ảnh (chờ \(pend))..."
+            if sessionTotalSavedPages > 0 {
+                autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Cuộn \(pct)% (dịch \(done), chờ \(pend))..."
+            } else {
+                autoPilotStatusText = "Đang tự cuộn \(pct)% • Đã dịch \(done) ảnh (chờ \(pend))..."
+            }
             return
 
         case "autoPilotFinished":
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                self.autoPilotStatusText = "Đã cuộn & dịch xong 100%! Đang lưu chương Offline..."
-                await self.saveCurrentChapterToOfflineLibrary(isAutoTriggered: false)
-
-                let shouldGoNext = self.settingsStore?.autoPilotNextChapter ?? false
-                if self.isAutoPilotRunning && shouldGoNext {
-                    self.autoPilotStatusText = "Đang tìm nút chuyển sang Chương tiếp theo..."
-                    let moved = await self.advanceToNextChapterIfAvailable()
-                    if !moved {
-                        self.stopAutoPilot()
-                        self.showToast("🎉 Đã tự cuộn, dịch & lưu xong tới chương cuối cùng!")
-                    }
-                } else {
-                    self.stopAutoPilot()
-                }
+                await self?.handleAutoPilotStepFinished()
             }
             return
 
         case "manualChapterFinished":
-            // Khi nút "Tự lưu: BẬT" đang mở, người đọc tự vuốt hết chương cũng tự động lưu lại luôn!
             if settingsStore?.autoSaveTranslatedChapter == true && !isAutoPilotRunning {
                 Task { @MainActor [weak self] in
                     await self?.saveCurrentChapterToOfflineLibrary(isAutoTriggered: true)

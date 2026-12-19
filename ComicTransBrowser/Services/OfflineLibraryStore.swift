@@ -121,6 +121,110 @@ final class OfflineLibraryStore: ObservableObject {
         saveChaptersIndex()
     }
 
+    /// Tạo mới một bộ/chương rỗng khi bắt đầu phiên "Tự Cày & Lưu" để gom nối tiếp từng ảnh (kể cả truyện lật từng trang!)
+    func createIncrementalChapterSession(title: String, sourceURL: String) throws -> OfflineChapter {
+        let chapterID = UUID()
+        let folderName = chapterID.uuidString
+        let folderURL = chaptersRootDir.appendingPathComponent(folderName, isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chapter = OfflineChapter(
+            id: chapterID,
+            title: cleanTitle.isEmpty ? "Truyện tự cày Offline" : cleanTitle,
+            sourceURL: sourceURL.components(separatedBy: "#").first ?? sourceURL,
+            folderName: folderName,
+            pages: []
+        )
+        chapters.insert(chapter, at: 0)
+        saveChaptersIndex()
+        return chapter
+    }
+
+    /// Nối thêm các trang ảnh mới vừa dịch xong vào bộ đang cày dở (lưu xuống ổ cứng ngay lập tức từng trang, không mất nếu dừng giữa chừng)
+    func appendPagesToSessionChapter(
+        chapterID: UUID,
+        pageURL: String,
+        items: [CollectedWebPageItem],
+        coordinator: TranslationCoordinator?,
+        sourceLanguage: ComicSourceLanguage,
+        engineMode: TranslationEngineMode
+    ) async -> Int {
+        guard let cIdx = chapters.firstIndex(where: { $0.id == chapterID }) else { return 0 }
+        let folderName = chapters[cIdx].folderName
+        let folderURL = chaptersRootDir.appendingPathComponent(folderName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+
+        var addedCount = 0
+
+        for item in items {
+            guard let currentChapterIdx = chapters.firstIndex(where: { $0.id == chapterID }) else { break }
+            let nextNumber = chapters[currentChapterIdx].pages.count + 1
+            downloadStatusText = "Đang lưu trang thứ \(nextNumber) vào Kho Offline..."
+
+            do {
+                let uiImage = try await ImageFetcher.shared.fetchImage(
+                    dataURLOrNil: item.dataURL,
+                    imageURLString: item.imageURL,
+                    pageURLString: pageURL
+                )
+                guard let jpgData = uiImage.jpegData(compressionQuality: 0.90) ?? uiImage.pngData() else {
+                    continue
+                }
+
+                var finalBubbles = item.preTranslatedBubbles
+                if finalBubbles == nil, let coord = coordinator {
+                    let outcome = await coord.processComicImage(
+                        uiImage,
+                        imageKey: item.imageURL.isEmpty ? "crawl_\(chapterID)_\(nextNumber)" : item.imageURL,
+                        sourceLanguage: sourceLanguage,
+                        engineMode: engineMode
+                    )
+                    if outcome.error == nil {
+                        finalBubbles = outcome.bubbles
+                    }
+                }
+
+                let fileName = String(format: "page_%04d.jpg", nextNumber)
+                let dest = folderURL.appendingPathComponent(fileName)
+                try jpgData.write(to: dest, options: .atomic)
+
+                if let latestIdx = chapters.firstIndex(where: { $0.id == chapterID }) {
+                    let pageEntry = OfflineChapterPage(
+                        id: "p_\(nextNumber)",
+                        index: nextNumber - 1,
+                        fileName: fileName,
+                        cachedBubbles: finalBubbles
+                    )
+                    chapters[latestIdx].pages.append(pageEntry)
+                    saveChaptersIndex()
+                    addedCount += 1
+                }
+            } catch {
+                continue
+            }
+        }
+
+        downloadStatusText = nil
+        // Nếu kết thúc mà chương rỗng 0 trang thì dọn bỏ
+        if let checkIdx = chapters.firstIndex(where: { $0.id == chapterID }),
+           chapters[checkIdx].pages.isEmpty && addedCount == 0 {
+            // Giữ tạm cho tới khi phiên kết thúc hoàn toàn
+        }
+        return addedCount
+    }
+
+    func removeChapterIfEmpty(chapterID: UUID) {
+        guard let idx = chapters.firstIndex(where: { $0.id == chapterID }),
+              chapters[idx].pages.isEmpty else {
+            return
+        }
+        let folder = chaptersRootDir.appendingPathComponent(chapters[idx].folderName, isDirectory: true)
+        try? FileManager.default.removeItem(at: folder)
+        chapters.remove(at: idx)
+        saveChaptersIndex()
+    }
+
     /// Lưu toàn bộ ảnh + BẢN DỊCH TIẾNG VIỆT của chương đang mở vào Kho Offline (tự dịch nốt trang nào chưa dịch!)
     func saveTranslatedChapter(
         title: String,

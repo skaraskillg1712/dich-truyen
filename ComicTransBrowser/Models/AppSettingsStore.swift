@@ -55,8 +55,13 @@ final class AppSettingsStore: ObservableObject {
         didSet { objectWillChange.send() }
     }
 
-    /// Khi chạy "Tự cuộn & Lưu", có tự động bấm sang Chương tiếp theo để cày nhiều chương liên tiếp không
-    @AppStorage("ct_autopilot_next_chapter") var autoPilotNextChapter: Bool = false {
+    /// Khi chạy "Tự Cày & Lưu", tự động bấm sang trang ảnh mới / chương tiếp theo (Mặc định BẬT theo nhu cầu rảnh tay)
+    @AppStorage("ct_autopilot_next_chapter") var autoPilotNextChapter: Bool = true {
+        didSet { objectWillChange.send() }
+    }
+
+    /// Giới hạn số trang ảnh tối đa gom trong 1 lần bấm Tự Cày & Lưu để tránh tràn bộ nhớ nếu treo máy quên tắt
+    @AppStorage("ct_autopilot_max_pages") var autoPilotMaxPages: Int = 150 {
         didSet { objectWillChange.send() }
     }
 

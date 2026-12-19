@@ -86,7 +86,14 @@ struct SettingsScreen: View {
 
                     Toggle("Tự động lưu chương vào Kho Offline khi dịch xong", isOn: $settings.autoSaveTranslatedChapter)
 
-                    Toggle("Tự qua chương kế tiếp khi bấm 'Cuộn & Lưu'", isOn: $settings.autoPilotNextChapter)
+                    Toggle("Tự bấm sang ảnh / trang mới khi chạy 'Tự cày & Lưu'", isOn: $settings.autoPilotNextChapter)
+
+                    Picker("Giới hạn trang mỗi phiên Tự cày", selection: $settings.autoPilotMaxPages) {
+                        Text("50 trang").tag(50)
+                        Text("150 trang").tag(150)
+                        Text("300 trang").tag(300)
+                        Text("500 trang").tag(500)
+                    }
 
                     Toggle("Nhớ trang truyện đang đọc dở khi mở lại App", isOn: $settings.rememberLastURL)
                 }

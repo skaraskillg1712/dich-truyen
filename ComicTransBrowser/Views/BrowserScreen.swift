@@ -258,16 +258,20 @@ struct BrowserScreen: View {
                     .clipShape(Capsule())
                 }
 
-                // 3. Nút Bật / Tắt Tự Cuộn -> Tự Dịch -> Tự Lưu lại
+                // 3. Nút Bật / Tắt Rảnh Tay: Tự Cuộn & Tự Lật Trang -> Dịch -> Gom Lưu lại
                 Button {
                     viewModel.toggleAutoPilot()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: viewModel.isAutoPilotRunning ? "stop.fill" : "play.fill")
                             .font(.system(size: 11, weight: .bold))
-                        Text(viewModel.isAutoPilotRunning ? "Dừng cuộn" : "Cuộn & Lưu")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .lineLimit(1)
+                        Text(
+                            viewModel.isAutoPilotRunning
+                                ? (viewModel.sessionTotalSavedPages > 0 ? "Dừng (\(viewModel.sessionTotalSavedPages))" : "Dừng cày")
+                                : "Tự cày & Lưu"
+                        )
+                        .font(.system(size: 11.5, weight: .bold))
+                        .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
@@ -414,23 +418,30 @@ struct BrowserScreen: View {
                         .clipShape(Circle())
                 }
 
-                // Menu Lưu ngay & Tùy chọn Tự qua chương sau
+                // Menu Lưu ngay & Tùy chọn Tự sang ảnh / trang sau
                 Menu {
                     Button {
                         Task { await viewModel.saveCurrentChapterToOfflineLibrary(isAutoTriggered: false) }
                     } label: {
-                        Label("Lưu ngay chương hiện tại vào Kho Offline", systemImage: "square.and.arrow.down.fill")
+                        Label("Lưu ngay trang hiện tại vào Kho Offline", systemImage: "square.and.arrow.down.fill")
                     }
 
                     Button {
                         viewModel.startAutoPilot()
                     } label: {
-                        Label("Bắt đầu Tự cuộn → Dịch hết → Lưu lại", systemImage: "play.circle.fill")
+                        Label("Bắt đầu Tự cuộn + Tự lật trang → Dịch → Lưu", systemImage: "play.circle.fill")
                     }
 
                     Divider()
 
-                    Toggle("Tự qua chương kế tiếp khi Cuộn & Lưu", isOn: $settings.autoPilotNextChapter)
+                    Toggle("Tự bấm sang ảnh / trang kế tiếp", isOn: $settings.autoPilotNextChapter)
+
+                    Picker("Giới hạn gom tối đa", selection: $settings.autoPilotMaxPages) {
+                        Text("Tối đa 50 ảnh/lần").tag(50)
+                        Text("Tối đa 150 ảnh/lần").tag(150)
+                        Text("Tối đa 300 ảnh/lần").tag(300)
+                        Text("Tối đa 500 ảnh/lần").tag(500)
+                    }
                 } label: {
                     Image(systemName: "arrow.down.to.line.circle.fill")
                         .font(.system(size: 16, weight: .semibold))

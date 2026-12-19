@@ -114,8 +114,7 @@ enum ComicScannerScript {
             }
             a.removeAttribute("target");
           } else if (evt === "click") {
-            const isUI = t.closest && t.closest('button, input, select, textarea, label, summary, [role="button"], nav, header');
-            if (!isUI && (t.tagName === "IMG" || t === document.body || t === document.documentElement)) {
+            if (t === document.body || t === document.documentElement) {
               ev.stopImmediatePropagation();
             }
           }
@@ -980,10 +979,11 @@ enum ComicScannerScript {
             });
 
             const latestPending = state.queue.length + state.inflightCount;
-            if (latestPending === 0 && (loadingComicImgs.length === 0 || state.autoPilotBottomTicks >= 8)) {
+            if (latestPending === 0 && (loadingComicImgs.length === 0 || state.autoPilotBottomTicks >= 7)) {
               state.autoPilotBottomTicks++;
-              // Đợi 3 nhịp (~1.9s) ở đáy xác nhận trang không nở thêm ảnh mới & đã dịch xong 100%
-              if (state.autoPilotBottomTicks >= 3) {
+              // Nếu đã có ảnh dịch xong ở trang này, chỉ cần xác nhận nhanh 1 nhịp (~0.55s) là chuyển sang ảnh/trang kế ngay!
+              const neededTicks = doneCount >= 1 ? 1 : 3;
+              if (state.autoPilotBottomTicks >= neededTicks) {
                 stopAutoPilotScroll();
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
                   window.webkit.messageHandlers.comicTrans.postMessage({
@@ -994,11 +994,10 @@ enum ComicScannerScript {
                 }
               }
             } else {
-              // Tối đa đợi ảnh hỏng không quá 8 nhịp
-              state.autoPilotBottomTicks = Math.min(8, state.autoPilotBottomTicks + 1);
+              state.autoPilotBottomTicks = Math.min(7, state.autoPilotBottomTicks + 1);
             }
           }
-        }, 650);
+        }, 550);
       }
 
       function stopAutoPilotScroll() {
@@ -1241,42 +1240,166 @@ enum ComicScannerScript {
         stopAutoPilot: function() {
           stopAutoPilotScroll();
         },
-        clickNextChapter: function() {
+        // Tự động tìm & bấm sang Ảnh mới / Trang mới / Chương mới (hỗ trợ cả web bấm vào ảnh, nút Next, phân trang số 1-2-3, SPA!)
+        advanceToNextPageOrImage: function(visitedUrls) {
+          const visited = new Set(Array.isArray(visitedUrls) ? visitedUrls : []);
           const curClean = location.href.split("#")[0];
-          const links = Array.from(document.querySelectorAll("a[href]"));
-          const nextRegex = /(chương\s*sau|chap\s*sau|chương\s*tiếp|chap\s*tiếp|next\s*chap|next\s*ep|^next$|下一话|下一章|下一页|다음\s*화|다음화|次の話|次へ)/i;
+          visited.add(curClean);
 
-          let bestUrl = "";
-          for (const a of links) {
-            if (a.classList.contains("__ct_ad_hidden__")) continue;
-            const raw = a.getAttribute("href") || "";
-            if (!raw || raw.startsWith("#") || raw.toLowerCase().startsWith("javascript:")) continue;
-            let full = "";
+          function cleanHref(raw) {
+            if (!raw || raw.startsWith("#") || raw.toLowerCase().startsWith("javascript:")) return "";
             try {
               const u = new URL(raw, location.href);
-              if (!sameSite(u.hostname, location.hostname)) continue;
-              if (u.href.split("#")[0] === curClean) continue;
-              full = u.href;
-            } catch (e) { continue; }
-
-            const rel = (a.getAttribute("rel") || "").toLowerCase();
-            const cls = ((a.id || "") + " " + (a.className || "")).toLowerCase();
-            const txt = (a.textContent || "").replace(/\s+/g, " ").trim();
-
-            if (rel === "next" || (txt.length <= 26 && nextRegex.test(txt))) {
-              bestUrl = full;
-              break;
-            }
-            if (!bestUrl && /\b(next[-_]?chap|chap[-_]?next|btn[-_]?next)\b/.test(cls)) {
-              bestUrl = full;
+              if (!sameSite(u.hostname, location.hostname)) return "";
+              if (isAdURL(u.href)) return "";
+              const noHash = u.href.split("#")[0];
+              if (visited.has(noHash)) return "";
+              return u.href;
+            } catch (e) {
+              return "";
             }
           }
 
-          if (bestUrl) {
-            location.assign(bestUrl);
-            return true;
+          function isVisible(el) {
+            if (!el || !el.getBoundingClientRect) return false;
+            if (el.classList && el.classList.contains("__ct_ad_hidden__")) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
           }
-          return false;
+
+          const prevExcludeRegex = /(prev|previous|trước|truoc|quay\s*lại|上一|이전|前へ|<<|‹|«|←)/i;
+          const nextTextRegex = /(trang\s*sau|trang\s*tiếp|ảnh\s*sau|ảnh\s*tiếp|chương\s*sau|chap\s*sau|chương\s*tiếp|chap\s*tiếp|next\s*page|next\s*chap|next\s*ep|next\s*image|^next$|^next\s*[>›»→]$|^[>›»→]{1,2}$|下一页|下一頁|下一话|下一章|다음\s*페이지|다음\s*화|다음화|^다음$|次のページ|次の話|次へ)/i;
+          const nextAttrRegex = /\b(next|page[-_]?next|next[-_]?page|chap[-_]?next|next[-_]?chap|btn[-_]?next|reader[-_]?next|nav[-_]?next)\b/i;
+
+          // 1. Thẻ <link rel="next"> chuẩn trong <head>
+          const headNext = document.querySelector("link[rel='next'][href]");
+          if (headNext) {
+            const url = cleanHref(headNext.getAttribute("href"));
+            if (url) {
+              location.assign(url);
+              return { status: "navigating", url: url };
+            }
+          }
+
+          // 2. Nút "Hiện toàn bộ ảnh / Load More" nếu trang đang ẩn bớt ảnh
+          const loadMoreRegex = /(hiện\s*tất\s*cả|xem\s*tất\s*cả|tải\s*thêm|load\s*all|read\s*all|show\s*all|load\s*more|展开全部|显示全部|전체\s*보기)/i;
+          const buttonsAndLinks = Array.from(document.querySelectorAll("button, a, [role='button']"));
+          for (const el of buttonsAndLinks) {
+            if (!isVisible(el) || el.__ctClickedLoadMore) continue;
+            const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+            if (txt.length >= 2 && txt.length <= 24 && loadMoreRegex.test(txt)) {
+              el.__ctClickedLoadMore = true;
+              el.click();
+              return { status: "clicked_in_page", note: "load_more" };
+            }
+          }
+
+          // 3. Nút hoặc Link "Next / Trang sau / Ảnh tiếp / >" rõ ràng
+          let spaNextCandidate = null;
+          for (const el of buttonsAndLinks) {
+            if (!isVisible(el)) continue;
+            const rel = (el.getAttribute("rel") || "").toLowerCase();
+            const attrSig = [
+              el.id || "",
+              typeof el.className === "string" ? el.className : "",
+              el.getAttribute("aria-label") || "",
+              el.getAttribute("title") || ""
+            ].join(" ");
+            const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+
+            if (prevExcludeRegex.test(txt) || prevExcludeRegex.test(attrSig)) continue;
+
+            const matchedNext =
+              rel === "next" ||
+              (txt.length > 0 && txt.length <= 26 && nextTextRegex.test(txt)) ||
+              nextAttrRegex.test(attrSig);
+
+            if (!matchedNext) continue;
+
+            if (el.tagName === "A") {
+              const rawHref = el.getAttribute("href") || "";
+              const validUrl = cleanHref(rawHref);
+              if (validUrl) {
+                location.assign(validUrl);
+                return { status: "navigating", url: validUrl };
+              }
+              if (!spaNextCandidate && (rawHref === "#" || rawHref.toLowerCase().startsWith("javascript:") || el.onclick)) {
+                spaNextCandidate = el;
+              }
+            } else if (!spaNextCandidate) {
+              spaNextCandidate = el;
+            }
+          }
+
+          // 4. Thanh phân trang đánh số [1] [2] [3] -> tìm trang hiện tại N rồi bấm N + 1
+          const activePageNodes = Array.from(
+            document.querySelectorAll(".active, .current, .selected, [aria-current='page'], .pagination span, .pager span, .page-numbers.current")
+          );
+          for (const node of activePageNodes) {
+            const t = (node.textContent || "").trim();
+            if (/^\d{1,4}$/.test(t)) {
+              const nextNumStr = String(parseInt(t, 10) + 1);
+              for (const el of buttonsAndLinks) {
+                if (!isVisible(el)) continue;
+                if ((el.textContent || "").trim() === nextNumStr) {
+                  if (el.tagName === "A") {
+                    const validUrl = cleanHref(el.getAttribute("href") || "");
+                    if (validUrl) {
+                      location.assign(validUrl);
+                      return { status: "navigating", url: validUrl };
+                    }
+                  }
+                  el.click();
+                  return { status: "clicked_in_page", note: "page_num_" + nextNumStr };
+                }
+              }
+            }
+          }
+
+          if (spaNextCandidate) {
+            spaNextCandidate.click();
+            return { status: "clicked_in_page", note: "spa_next_btn" };
+          }
+
+          // 5. Kiểu phổ biến nhất của web bắt bấm từng ảnh: Bấm trực tiếp vào tấm ảnh truyện!
+          const comicImgs = Array.from(document.querySelectorAll("img")).filter(isComicImage);
+          if (comicImgs.length >= 1) {
+            const mainImg = comicImgs[comicImgs.length - 1];
+            const wrapA = mainImg.closest("a");
+            if (wrapA) {
+              const validUrl = cleanHref(wrapA.getAttribute("href") || "");
+              if (validUrl) {
+                location.assign(validUrl);
+                return { status: "navigating", url: validUrl };
+              }
+              wrapA.click();
+              return { status: "clicked_in_page", note: "wrapped_comic_img" };
+            }
+
+            // Nếu trang chỉ có 1-2 ảnh (đặc trưng chế độ đọc lật từng trang SPA không dùng thẻ <a>),
+            // giả lập cú chạm vào bên phải tấm ảnh truyện để lật sang ảnh mới!
+            if (comicImgs.length <= 2) {
+              mainImg.scrollIntoView({ block: "center", behavior: "instant" });
+              const r = mainImg.getBoundingClientRect();
+              const clickX = r.left + r.width * 0.78;
+              const clickY = r.top + r.height * 0.5;
+              if (state.rootLayer) state.rootLayer.style.display = "none";
+              const targetEl = document.elementFromPoint(clickX, clickY) || mainImg;
+              if (state.rootLayer) state.rootLayer.style.display = "";
+              ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach((type) => {
+                targetEl.dispatchEvent(new MouseEvent(type, {
+                  bubbles: true,
+                  cancelable: true,
+                  view: window,
+                  clientX: clickX,
+                  clientY: clickY
+                }));
+              });
+              return { status: "clicked_in_page", note: "tap_comic_img_right" };
+            }
+          }
+
+          return { status: "no_next_found" };
         },
         collectChapterImages: function() {
           const pages = [];
