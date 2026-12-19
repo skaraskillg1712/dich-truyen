@@ -475,7 +475,7 @@ enum ComicScannerScript {
         if (!img || img.tagName !== "IMG") return false;
         if (img.classList.contains("__ct_ad_hidden__")) return false;
         const src = (img.currentSrc || img.src || "").toLowerCase();
-        if (!src || src.endsWith(".svg")) return false;
+        if (!src || src.endsWith(".svg") || src.includes("logo") || src.includes("avatar")) return false;
         if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return false;
 
         const parentA = img.closest("a[href]");
@@ -489,11 +489,13 @@ enum ComicScannerScript {
         const nw = img.naturalWidth || 0;
         const nh = img.naturalHeight || 0;
 
-        if (rect.width > rect.height * 2.1 && rect.height < 260) return false;
-        if (rect.width < 200 || rect.height < 200) {
-          if (!(nw >= 420 && nh >= 420 && rect.width >= 170)) return false;
+        // Chỉ loại trừ ảnh động .gif dẹt ngang (banner quảng cáo), GIỮ LẠI toàn bộ ảnh truyện bị web cắt thành lát mỏng (ví dụ cao 50-180px)!
+        if ((src.includes(".gif") || src.startsWith("data:image/gif")) && rect.width > rect.height * 1.9 && rect.height < 265) {
+          return false;
         }
-        return true;
+        if (rect.width >= 185 && rect.height >= 42) return true;
+        if (nw >= 380 && nh >= 60 && rect.width >= 150) return true;
+        return false;
       }
 
       function ensureLayerForRecord(img, rec) {
@@ -541,18 +543,21 @@ enum ComicScannerScript {
       }
 
       // =========================================================================
-      // THUẬT TOÁN TÁCH BIÊN CHỐNG CHỒNG LẤP TUYỆT ĐỐI & CO CHỮ NHỊ PHÂN (5px..maxPx)
-      // Không bao giờ cho phép 2 ô thoại đè lên nhau làm mất chữ!
+      // THUẬT TOÁN CO GIÃN THÔNG MINH VÀO VÙNG TRỐNG AN TOÀN (KHÔNG MẤT CHỮ & KHÔNG ĐÈ NHAU)
+      // 1. Giữ khoảng cách an toàn tối thiểu 2px giữa mọi ô thoại.
+      // 2. Nếu câu Tiếng Việt dài hơn ô chữ gốc, tự động nới khung ra vùng trống xung quanh
+      //    (chỉ nới tối đa tới sát ranh giới ô kế bên, tuyệt đối không đè lên nhau!).
+      // 3. Co chữ mượt tới khi 100% chữ nằm trọn trong khung, không bao giờ cắt cụt chữ!
       // =========================================================================
       function layoutAndFitBubblesInLayer(layerEl) {
         const lw = layerEl.clientWidth;
         const lh = layerEl.clientHeight;
-        if (lw <= 20 || lh <= 20) return;
+        if (lw <= 20 || lh <= 16) return;
 
         const nodes = Array.from(layerEl.querySelectorAll(".__ct_bubble__"));
         if (!nodes.length) return;
 
-        // 1. Tính tọa độ pixel mục tiêu của từng ô thoại
+        // 1. Tọa độ khởi tạo từ Swift
         const boxes = nodes.map((el) => {
           const nx = Number(el.dataset.nx) || 0;
           const ny = Number(el.dataset.ny) || 0;
@@ -562,82 +567,101 @@ enum ComicScannerScript {
           let y1 = ny * lh;
           let x2 = (nx + nw) * lw;
           let y2 = (ny + nh) * lh;
-          // Đảm bảo kích thước tối thiểu vừa phải nhưng không phình lấn sang ô bên cạnh
-          if (x2 - x1 < 22) {
+          if (x2 - x1 < 26) {
             const mid = (x1 + x2) * 0.5;
-            x1 = Math.max(0, mid - 11);
-            x2 = Math.min(lw, mid + 11);
+            x1 = Math.max(1, mid - 13);
+            x2 = Math.min(lw - 1, mid + 13);
           }
-          if (y2 - y1 < 15) {
+          if (y2 - y1 < 18) {
             const mid = (y1 + y2) * 0.5;
-            y1 = Math.max(0, mid - 7.5);
-            y2 = Math.min(lh, mid + 7.5);
+            y1 = Math.max(1, mid - 9);
+            y2 = Math.min(lh - 1, mid + 9);
           }
           return { el, x1, y1, x2, y2 };
         });
 
-        // 2. Hậu kiểm chống va chạm pixel trên màn hình hiển thị (cách nhau tối thiểu 2px)
-        const minGap = 1.0;
-        for (let pass = 0; pass < 2; pass++) {
-          for (let i = 0; i < boxes.length; i++) {
-            for (let j = i + 1; j < boxes.length; j++) {
-              const a = boxes[i];
-              const b = boxes[j];
-              const ix = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
-              const iy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
-              if (ix > -minGap && iy > -minGap) {
-                const dy = Math.abs((a.y1 + a.y2) * 0.5 - (b.y1 + b.y2) * 0.5);
-                const dx = Math.abs((a.x1 + a.x2) * 0.5 - (b.x1 + b.x2) * 0.5);
-                if (dy >= dx * 0.4) {
-                  const midY = (Math.max(a.y1, b.y1) + Math.min(a.y2, b.y2)) * 0.5;
-                  if ((a.y1 + a.y2) <= (b.y1 + b.y2)) {
-                    a.y2 = Math.max(a.y1 + 12, midY - minGap);
-                    b.y1 = Math.min(b.y2 - 12, midY + minGap);
+        // 2. Tách biên khởi tạo nếu có 2 ô chạm nhau
+        const gap = 2.0;
+        function separateAll(arr) {
+          for (let pass = 0; pass < 2; pass++) {
+            for (let i = 0; i < arr.length; i++) {
+              for (let j = i + 1; j < arr.length; j++) {
+                const a = arr[i], b = arr[j];
+                const ix = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+                const iy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+                if (ix > -gap && iy > -gap) {
+                  const dy = Math.abs((a.y1 + a.y2) * 0.5 - (b.y1 + b.y2) * 0.5);
+                  const dx = Math.abs((a.x1 + a.x2) * 0.5 - (b.x1 + b.x2) * 0.5);
+                  if (dy >= dx * 0.4) {
+                    const midY = (Math.max(a.y1, b.y1) + Math.min(a.y2, b.y2)) * 0.5;
+                    if ((a.y1 + a.y2) <= (b.y1 + b.y2)) {
+                      a.y2 = Math.max(a.y1 + 12, midY - gap * 0.5);
+                      b.y1 = Math.min(b.y2 - 12, midY + gap * 0.5);
+                    } else {
+                      b.y2 = Math.max(b.y1 + 12, midY - gap * 0.5);
+                      a.y1 = Math.min(a.y2 - 12, midY + gap * 0.5);
+                    }
                   } else {
-                    b.y2 = Math.max(b.y1 + 12, midY - minGap);
-                    a.y1 = Math.min(a.y2 - 12, midY + minGap);
-                  }
-                } else {
-                  const midX = (Math.max(a.x1, b.x1) + Math.min(a.x2, b.x2)) * 0.5;
-                  if ((a.x1 + a.x2) <= (b.x1 + b.x2)) {
-                    a.x2 = Math.max(a.x1 + 14, midX - minGap);
-                    b.x1 = Math.min(b.x2 - 14, midX + minGap);
-                  } else {
-                    b.x2 = Math.max(b.x1 + 14, midX - minGap);
-                    a.x1 = Math.min(a.x2 - 14, midX + minGap);
+                    const midX = (Math.max(a.x1, b.x1) + Math.min(a.x2, b.x2)) * 0.5;
+                    if ((a.x1 + a.x2) <= (b.x1 + b.x2)) {
+                      a.x2 = Math.max(a.x1 + 14, midX - gap * 0.5);
+                      b.x1 = Math.min(b.x2 - 14, midX + gap * 0.5);
+                    } else {
+                      b.x2 = Math.max(b.x1 + 14, midX - gap * 0.5);
+                      a.x1 = Math.min(a.x2 - 14, midX + gap * 0.5);
+                    }
                   }
                 }
               }
             }
           }
         }
+        separateAll(boxes);
 
-        // 3. Áp dụng kích thước cố định không chồng lấp & Binary Search cỡ chữ vừa khít 100% bên trong ô
-        const minPx = 5.2;
-        const maxPx = Math.max(8.0, state.maxFontPx * state.fontScale);
+        // Hàm tìm biên mở rộng tối đa cho ô thứ idx mà KHÔNG chạm vào bất kỳ ô nào khác
+        function computeSafeBounds(idx) {
+          const cur = boxes[idx];
+          const baseW = cur.x2 - cur.x1;
+          const baseH = cur.y2 - cur.y1;
+          // Cho phép nới rộng tối đa mỗi bên ~32px ngang và ~42px dọc nếu xung quanh trống trải
+          let minL = Math.max(2, cur.x1 - Math.min(36, Math.max(14, baseW * 0.35)));
+          let maxR = Math.min(lw - 2, cur.x2 + Math.min(36, Math.max(14, baseW * 0.35)));
+          let minT = Math.max(1, cur.y1 - Math.min(44, Math.max(14, baseH * 0.65)));
+          let maxB = Math.min(lh - 1, cur.y2 + Math.min(44, Math.max(14, baseH * 0.65)));
 
-        for (const b of boxes) {
-          const el = b.el;
-          const span = el.querySelector(".__ct_bubble_txt__");
-          if (!span) continue;
+          // Khoá biên ngang trước theo các ô nằm cùng tầm cao
+          for (let j = 0; j < boxes.length; j++) {
+            if (j === idx) continue;
+            const o = boxes[j];
+            const vertOverlap = Math.min(cur.y2 + 4, o.y2) - Math.max(cur.y1 - 4, o.y1);
+            if (vertOverlap > 0) {
+              if (o.x2 <= cur.x1 + 2) minL = Math.max(minL, o.x2 + gap);
+              if (o.x1 >= cur.x2 - 2) maxR = Math.min(maxR, o.x1 - gap);
+            }
+          }
 
-          const boxW = Math.max(16, b.x2 - b.x1);
-          const boxH = Math.max(12, b.y2 - b.y1);
+          // Khoá biên dọc theo khoảng ngang mới [minL, maxR]
+          for (let j = 0; j < boxes.length; j++) {
+            if (j === idx) continue;
+            const o = boxes[j];
+            const horizOverlap = Math.min(maxR, o.x2) - Math.max(minL, o.x1);
+            if (horizOverlap > 0) {
+              if (o.y2 <= cur.y1 + 2) minT = Math.max(minT, o.y2 + gap);
+              if (o.y1 >= cur.y2 - 2) maxB = Math.min(maxB, o.y1 - gap);
+            }
+          }
 
-          el.style.fontFamily = state.fontFamily;
-          el.style.left = b.x1.toFixed(1) + "px";
-          el.style.top = b.y1.toFixed(1) + "px";
-          el.style.width = boxW.toFixed(1) + "px";
-          el.style.height = boxH.toFixed(1) + "px";
+          return {
+            minL: Math.min(cur.x1, minL),
+            maxR: Math.max(cur.x2, maxR),
+            minT: Math.min(cur.y1, minT),
+            maxB: Math.max(cur.y2, maxB)
+          };
+        }
 
-          const availW = Math.max(10, boxW - 4);
-          const availH = Math.max(9, boxH - 2);
-
-          let lo = minPx;
-          let hi = maxPx;
-          let best = minPx;
-
-          for (let step = 0; step < 9; step++) {
+        function findBestFont(span, availW, availH, loPx, hiPx) {
+          let lo = loPx, hi = hiPx, best = loPx;
+          for (let s = 0; s < 9; s++) {
             const mid = (lo + hi) * 0.5;
             span.style.fontSize = mid.toFixed(2) + "px";
             if (span.scrollWidth <= availW + 0.8 && span.offsetHeight <= availH + 0.8) {
@@ -648,6 +672,78 @@ enum ComicScannerScript {
             }
           }
           span.style.fontSize = best.toFixed(2) + "px";
+          return best;
+        }
+
+        const comfortableMinPx = Math.max(7.2, 8.8 * Math.min(1.0, state.fontScale));
+        const hardMinPx = 4.2;
+        const maxPx = Math.max(8.5, state.maxFontPx * state.fontScale);
+
+        // 3. Duyệt từng ô: thử khung gốc trước, nếu chữ bị bé hoặc tràn thì nới mượt ra vùng trống an toàn!
+        for (let i = 0; i < boxes.length; i++) {
+          const b = boxes[i];
+          const el = b.el;
+          const span = el.querySelector(".__ct_bubble_txt__");
+          if (!span) continue;
+
+          el.style.fontFamily = state.fontFamily;
+
+          let boxW = Math.max(18, b.x2 - b.x1);
+          let boxH = Math.max(14, b.y2 - b.y1);
+          el.style.width = boxW.toFixed(1) + "px";
+          el.style.height = boxH.toFixed(1) + "px";
+
+          let chosen = findBestFont(span, boxW - 4, boxH - 2, hardMinPx, maxPx);
+          const overflowsAtChosen = span.scrollWidth > boxW - 3 || span.offsetHeight > boxH - 1;
+
+          // Nếu chữ bị ép nhỏ dưới ngưỡng dễ đọc HOẶC vẫn còn tràn -> nới khung ra vùng trống không va chạm!
+          if (chosen < comfortableMinPx || overflowsAtChosen) {
+            const safe = computeSafeBounds(i);
+            const safeW = Math.max(boxW, safe.maxR - safe.minL);
+            const safeH = Math.max(boxH, safe.maxB - safe.minT);
+
+            if (safeW > boxW + 2 || safeH > boxH + 2) {
+              // Nới chiều ngang trước để câu Tiếng Việt bớt xuống dòng, sau đó đo chiều cao thực tế cần dùng
+              b.x1 = safe.minL;
+              b.x2 = safe.maxR;
+              boxW = b.x2 - b.x1;
+              el.style.width = boxW.toFixed(1) + "px";
+              el.style.height = safeH.toFixed(1) + "px";
+
+              chosen = findBestFont(span, boxW - 4, safeH - 2, hardMinPx, maxPx);
+
+              // Co chiều cao khung ôm vừa khít lượng chữ thực tế (không làm hộp trắng to thừa thãi che tranh)
+              const neededH = Math.min(safeH, Math.max(boxH, span.offsetHeight + 4));
+              const cy = (b.y1 + b.y2) * 0.5;
+              let newY1 = cy - neededH * 0.5;
+              let newY2 = cy + neededH * 0.5;
+              if (newY1 < safe.minT) {
+                newY1 = safe.minT;
+                newY2 = Math.min(safe.maxB, newY1 + neededH);
+              }
+              if (newY2 > safe.maxB) {
+                newY2 = safe.maxB;
+                newY1 = Math.max(safe.minT, newY2 - neededH);
+              }
+              b.y1 = newY1;
+              b.y2 = newY2;
+              boxH = Math.max(14, b.y2 - b.y1);
+            }
+          }
+
+          el.style.left = b.x1.toFixed(1) + "px";
+          el.style.top = b.y1.toFixed(1) + "px";
+          el.style.width = boxW.toFixed(1) + "px";
+          el.style.height = boxH.toFixed(1) + "px";
+
+          // Bảo hiểm cuối cùng: ép hạ từng 0.25px tới khi 100% dòng chữ nằm lọt bên trong khung (KHÔNG BAO GIỜ CẮT MẤT CHỮ!)
+          let finalPx = chosen;
+          let guard = 0;
+          while ((span.offsetHeight > boxH - 1 || span.scrollWidth > boxW - 2) && finalPx > 3.8 && guard < 18) {
+            finalPx -= 0.25;
+            span.style.fontSize = finalPx.toFixed(2) + "px";
+            guard++;
+          }
         }
       }
 
@@ -921,7 +1017,10 @@ enum ComicScannerScript {
         });
         setInterval(() => {
           if (state.adBlock) sweepVisualAds();
-        }, 1600);
+          if (state.autoTranslate && window.__ComicTrans) {
+            window.__ComicTrans.translateVisibleNow();
+          }
+        }, 1500);
       }
 
       if (document.readyState === "loading") {

@@ -476,15 +476,20 @@ private struct ThumbnailColorSampler {
         let pickIdx = min(samples.count - 1, Int(Double(samples.count) * 0.68))
         let picked = samples.isEmpty ? (r: 255, g: 255, b: 255, lum: 1.0) : samples[pickIdx]
 
-        // Nếu là bong bóng nền trắng, thăm dò mở rộng ngang nhẹ (tối đa 22% mỗi bên) vào khoảng trắng lòng bong bóng để chữ Tiếng Việt rộng rãi mà không vượt ra ngoài viền đen
-        if picked.lum >= 0.74 {
+        // Nếu là bong bóng nền sáng, thăm dò mở rộng cả 4 HƯỚNG (trái, phải, TRÊN, DƯỚI) vào khoảng trắng lòng bong bóng (dừng trước viền đen)
+        // Giúp câu gốc 1 dòng ngắn khi dịch sang Tiếng Việt 2-3 dòng có trọn vẹn diện tích thật của ô thoại!
+        if picked.lum >= 0.72 {
             let scaleX = imageWidth / CGFloat(width)
+            let scaleY = imageHeight / CGFloat(height)
             let midTY = (minY + maxY) / 2
-            let maxStepX = min(10, max(2, Int(Double(maxX - minX) * 0.22)))
+            let midTX = (minX + maxX) / 2
+
+            let maxStepX = min(16, max(3, Int(Double(maxX - minX) * 0.36)))
+            let maxStepY = min(18, max(3, Int(Double(maxY - minY) * 0.85)))
 
             var growLeftPx = 0
             for d in 1...maxStepX {
-                if minX - d >= 0 && readPixel(x: minX - d, y: midTY).lum > 0.75 {
+                if minX - d >= 0 && readPixel(x: minX - d, y: midTY).lum > 0.72 {
                     growLeftPx = d
                 } else {
                     break
@@ -493,8 +498,26 @@ private struct ThumbnailColorSampler {
 
             var growRightPx = 0
             for d in 1...maxStepX {
-                if maxX + d < width && readPixel(x: maxX + d, y: midTY).lum > 0.75 {
+                if maxX + d < width && readPixel(x: maxX + d, y: midTY).lum > 0.72 {
                     growRightPx = d
+                } else {
+                    break
+                }
+            }
+
+            var growTopPx = 0
+            for d in 1...maxStepY {
+                if minY - d >= 0 && readPixel(x: midTX, y: minY - d).lum > 0.72 {
+                    growTopPx = d
+                } else {
+                    break
+                }
+            }
+
+            var growBotPx = 0
+            for d in 1...maxStepY {
+                if maxY + d < height && readPixel(x: midTX, y: maxY + d).lum > 0.72 {
+                    growBotPx = d
                 } else {
                     break
                 }
@@ -502,10 +525,18 @@ private struct ThumbnailColorSampler {
 
             let extraLeft = max(0, CGFloat(growLeftPx - 1) * scaleX)
             let extraRight = max(0, CGFloat(growRightPx - 1) * scaleX)
+            let extraTop = max(0, CGFloat(growTopPx - 1) * scaleY)
+            let extraBot = max(0, CGFloat(growBotPx - 1) * scaleY)
+
             let newX = max(0, padded.minX - extraLeft)
             let newMaxX = min(imageWidth, padded.maxX + extraRight)
+            let newY = max(0, padded.minY - extraTop)
+            let newMaxY = min(imageHeight, padded.maxY + extraBot)
+
             padded.origin.x = newX
-            padded.size.width = max(16, newMaxX - newX)
+            padded.size.width = max(18, newMaxX - newX)
+            padded.origin.y = newY
+            padded.size.height = max(16, newMaxY - newY)
         }
 
         if picked.lum >= 0.72 {

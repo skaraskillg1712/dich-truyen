@@ -315,10 +315,10 @@ final class TranslationCoordinator: ObservableObject {
             }
         }
 
-        if hangulCount >= 2 && hangulCount >= kanaCount {
+        if hangulCount >= 1 && hangulCount >= kanaCount {
             return "ko"
         }
-        if kanaCount >= 2 {
+        if kanaCount >= 1 {
             return "ja"
         }
 
