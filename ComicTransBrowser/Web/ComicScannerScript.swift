@@ -1181,19 +1181,45 @@ enum ComicScannerScript {
         rec.layerEl.innerHTML = "";
 
         if (payload.errorMessage) {
+          rec.autoHealTries = (rec.autoHealTries || 0) + 1;
+          if (rec.autoHealTries <= 2) {
+            // Tự động thử dịch lại ngầm tối đa 2 lần trước khi báo lỗi đỏ cho người dùng!
+            rec.status = "queued";
+            const retryBadge = document.createElement("div");
+            retryBadge.className = "__ct_spinner_badge__";
+            retryBadge.textContent = "Đang tự dịch lại (" + rec.autoHealTries + "/2)...";
+            rec.layerEl.appendChild(retryBadge);
+            const delayMs = 750 * rec.autoHealTries;
+            setTimeout(() => {
+              if (document.contains(img) && rec.status !== "done") {
+                rec.status = "idle";
+                enqueueImage(img, true);
+              }
+            }, delayMs);
+            reportStats();
+            pumpQueue();
+            return;
+          }
+
           const errBadge = document.createElement("div");
           errBadge.className = "__ct_spinner_badge__";
           errBadge.style.background = "rgba(185, 28, 28, 0.88)";
-          errBadge.textContent = "Lỗi dịch (chạm thử lại)";
+          errBadge.textContent = payload.engineUsed === "Lỗi tải ảnh"
+            ? "Mạng yếu chưa tải được ảnh (chạm thử lại)"
+            : "Chưa tải gói Offline / Lỗi mạng (chạm thử lại)";
           errBadge.style.pointerEvents = "auto";
           errBadge.onclick = (ev) => {
             ev.stopPropagation();
+            rec.autoHealTries = 0;
             enqueueImage(img, true);
           };
           rec.layerEl.appendChild(errBadge);
+          reportStats();
           pumpQueue();
           return;
         }
+
+        rec.autoHealTries = 0;
 
         const frag = document.createDocumentFragment();
         for (const b of rec.bubbles) {

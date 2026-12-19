@@ -70,17 +70,31 @@ actor ImageFetcher {
             }
         }
 
-        let (data, response) = try await session.data(for: request)
-        if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
-            throw URLError(.badServerResponse)
+        var lastError: Error = URLError(.badServerResponse)
+        let retryDelays: [UInt64] = [0, 400_000_000, 950_000_000]
+
+        for (attempt, delayNs) in retryDelays.enumerated() {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+                    lastError = URLError(.badServerResponse)
+                    continue
+                }
+                guard let image = UIImage(data: data) else {
+                    lastError = URLError(.cannotDecodeContentData)
+                    continue
+                }
+                memoryCache.setObject(image, forKey: rawURL as NSString)
+                return image
+            } catch {
+                lastError = error
+            }
         }
 
-        guard let image = UIImage(data: data) else {
-            throw URLError(.cannotDecodeContentData)
-        }
-
-        memoryCache.setObject(image, forKey: rawURL as NSString)
-        return image
+        throw lastError
     }
 
     func fetchRawImageData(imageURLString: String, pageURLString: String?) async throws -> Data {

@@ -72,7 +72,7 @@ enum OfflinePackStatus: Equatable {
     }
 }
 
-// MARK: - Bộ điều phối OCR + Dịch Offline (Apple Translation) + Dự phòng (Google GTX)
+// MARK: - Bộ điều phối OCR + Dịch Offline bền vững (Apple Translation) + Dự phòng gộp lô (Google GTX)
 
 @MainActor
 final class TranslationCoordinator: ObservableObject {
@@ -93,10 +93,19 @@ final class TranslationCoordinator: ObservableObject {
     let appleWakeSignal = PassthroughSubject<String, Never>()
 
     private var appleQueue: [QueuedAppleJob] = []
-    private var isConsumingAppleSession: Bool = false
+    private(set) var hasLiveAppleSession: Bool = false
+    private var liveAppleSessionSource: String = ""
     private var isWaitingForAppleSessionWake: Bool = false
+    private var sessionJobWaiter: CheckedContinuation<Void, Never>? = nil
+
     private var textCache: [String: String] = [:]
     private var imageBubblesCache: [String: [TranslatedBubble]] = [:]
+
+    init() {
+        Task { [weak self] in
+            await self?.refreshOfflinePackStatuses()
+        }
+    }
 
     var isAppleTranslationSupportedOnDevice: Bool {
         if #available(iOS 18.0, *) {
@@ -195,7 +204,7 @@ final class TranslationCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - Dịch danh sách câu thoại (Ưu tiên cache -> Apple Offline -> Google GTX)
+    // MARK: - Dịch danh sách câu thoại (Ưu tiên cache -> Phiên Apple Offline giữ nóng -> Google GTX gộp lô)
 
     func translateBatch(
         texts: [String],
@@ -211,12 +220,18 @@ final class TranslationCoordinator: ObservableObject {
         var uncachedTexts: [String] = []
 
         for (i, t) in texts.enumerated() {
-            let key = "\(resolvedAppleSource)|\(t)"
+            let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !Self.needsActualTranslation(clean) {
+                // Nếu ô thoại chỉ là ký hiệu, số hoặc âm thanh ngắn ("!?", "12", "...") thì giữ nguyên luôn, khỏi tốn lượt dịch hay văng lỗi!
+                results[i] = t
+                continue
+            }
+            let key = "\(resolvedAppleSource)|\(clean)"
             if let hit = textCache[key] {
                 results[i] = hit
             } else {
                 uncachedIndices.append(i)
-                uncachedTexts.append(t)
+                uncachedTexts.append(clean)
             }
         }
 
@@ -243,7 +258,7 @@ final class TranslationCoordinator: ObservableObject {
                     userInfo: [NSLocalizedDescriptionKey: "Chế độ Offline 100% của Apple yêu cầu iOS 18 trở lên. Hãy đổi sang chế độ Google Dịch trong Cài đặt."]
                 )
             }
-            fetchedTranslations = try await enqueueAppleBatch(
+            fetchedTranslations = try await enqueueAppleBatchWithRetry(
                 texts: uncachedTexts,
                 sourceCode: resolvedAppleSource
             )
@@ -252,14 +267,14 @@ final class TranslationCoordinator: ObservableObject {
         case .appleOfflineFirst:
             if isAppleTranslationSupportedOnDevice {
                 do {
-                    fetchedTranslations = try await enqueueAppleBatch(
+                    fetchedTranslations = try await enqueueAppleBatchWithRetry(
                         texts: uncachedTexts,
                         sourceCode: resolvedAppleSource
                     )
                     engineLabel = "Apple Offline"
                 } catch {
-                    // Dự phòng mượt qua Google Dịch nếu người dùng chưa tải gói ngôn ngữ Offline
-                    lastStatusBanner = "Chưa sẵn sàng gói Offline (\(resolvedAppleSource)→vi), đang tự dùng Google Dịch. Vào Cài đặt để tải gói Offline."
+                    // Dự phòng mượt qua Google Dịch gộp lô nếu máy chưa tải gói ngôn ngữ Offline đó
+                    lastStatusBanner = "Gói Offline (\(resolvedAppleSource)→vi) chưa tải trong Cài đặt, đang tự dùng Google Dịch dự phòng."
                     fetchedTranslations = try await translateViaGoogleGTX(
                         texts: uncachedTexts,
                         sourceCode: sourceLanguage == .auto ? "auto" : sourceLanguage.googleLanguageCode
@@ -290,11 +305,27 @@ final class TranslationCoordinator: ObservableObject {
         return (results, engineLabel)
     }
 
-    // MARK: - Nhận diện ngôn ngữ Offline bằng Unicode + NaturalLanguage
+    private static func needsActualTranslation(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        for scalar in text.unicodeScalars {
+            if CharacterSet.letters.contains(scalar) {
+                return true
+            }
+            let v = scalar.value
+            if (0x3040...0x30FF).contains(v) ||
+               (0x3400...0x9FFF).contains(v) ||
+               (0xAC00...0xD7AF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Nhận diện ngôn ngữ thông minh (Ưu tiên khớp gói Offline đã tải sẵn trong máy!)
 
     private func resolveAppleSourceCode(for texts: [String], preference: ComicSourceLanguage) -> String {
         if let explicit = preference.appleLocaleIdentifier {
-            return explicit
+            return preferInstalledChineseVariant(explicit)
         }
 
         let joined = texts.joined(separator: " ")
@@ -327,19 +358,39 @@ final class TranslationCoordinator: ObservableObject {
         recognizer.processString(joined)
         if let dominant = recognizer.dominantLanguage {
             switch dominant {
-            case .korean: return "ko"
-            case .japanese: return "ja"
-            case .traditionalChinese: return "zh-Hant"
-            case .simplifiedChinese: return "zh-Hans"
-            case .english: return "en"
-            default: break
+            case .korean:
+                return "ko"
+            case .japanese:
+                return "ja"
+            case .traditionalChinese:
+                return preferInstalledChineseVariant("zh-Hant")
+            case .simplifiedChinese:
+                return preferInstalledChineseVariant("zh-Hans")
+            case .english:
+                return "en"
+            default:
+                break
             }
         }
 
         if hanCount > latinCount && hanCount > 0 {
-            return "zh-Hans"
+            return preferInstalledChineseVariant("zh-Hans")
         }
         return "en"
+    }
+
+    /// Nếu máy người dùng chỉ tải gói Trung Giản Thể mà câu thoại ngắn bị đoán nhầm là Phồn Thể (hoặc ngược lại) -> tự khớp sang gói ĐÃ TẢI OFFLINE!
+    private func preferInstalledChineseVariant(_ candidate: String) -> String {
+        if candidate == "zh-Hant" {
+            if packStatuses[.chineseTraditional] != .installed && packStatuses[.chineseSimplified] == .installed {
+                return "zh-Hans"
+            }
+        } else if candidate == "zh-Hans" {
+            if packStatuses[.chineseSimplified] != .installed && packStatuses[.chineseTraditional] == .installed {
+                return "zh-Hant"
+            }
+        }
+        return candidate
     }
 
     // MARK: - Quản lý gói ngôn ngữ Offline iOS 18+
@@ -383,32 +434,63 @@ final class TranslationCoordinator: ObservableObject {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let promise = PreparePackPromise(cont)
             appleQueue.append(QueuedAppleJob(sourceCode: code, payload: .prepare(promise: promise)))
-            kickNextAppleJobIfNeeded()
+            notifyOrWakeAppleWorker()
         }
         await refreshOfflinePackStatuses()
     }
 
-    private func enqueueAppleBatch(texts: [String], sourceCode: String) async throws -> [String] {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String], Error>) in
-            let promise = BatchTranslationPromise(cont)
-            appleQueue.append(QueuedAppleJob(sourceCode: sourceCode, payload: .batch(texts: texts, promise: promise)))
-            kickNextAppleJobIfNeeded()
+    private func enqueueAppleBatchWithRetry(texts: [String], sourceCode: String) async throws -> [String] {
+        do {
+            return try await enqueueAppleBatchOnce(texts: texts, sourceCode: sourceCode)
+        } catch {
+            // Nếu gói ngôn ngữ đã cài sẵn trên máy mà bị hụt nhịp chuyển phiên iOS -> tự thử lại ngay sau 0.2s!
+            let matchingLang = ComicSourceLanguage.allCases.first { $0.appleLocaleIdentifier == sourceCode }
+            if let lang = matchingLang, packStatuses[lang] == .installed {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                return try await enqueueAppleBatchOnce(texts: texts, sourceCode: sourceCode)
+            }
+            throw error
         }
     }
 
-    private func kickNextAppleJobIfNeeded() {
-        guard !isConsumingAppleSession, !isWaitingForAppleSessionWake, let next = appleQueue.first else { return }
+    private func enqueueAppleBatchOnce(texts: [String], sourceCode: String) async throws -> [String] {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String], Error>) in
+            let promise = BatchTranslationPromise(cont)
+            appleQueue.append(QueuedAppleJob(sourceCode: sourceCode, payload: .batch(texts: texts, promise: promise)))
+            notifyOrWakeAppleWorker()
+        }
+    }
+
+    private func notifyOrWakeAppleWorker() {
+        guard let next = appleQueue.first else { return }
+
+        if hasLiveAppleSession {
+            if liveAppleSessionSource == next.sourceCode {
+                // Đã có sẵn phiên Neural Engine đang mở đúng ngôn ngữ -> đánh thức xử lý ngay lập tức (không đóng/mở lại phiên!)
+                sessionJobWaiter?.resume()
+                sessionJobWaiter = nil
+                return
+            } else {
+                // Nếu không còn việc nào thuộc ngôn ngữ hiện tại thì đánh thức vòng lặp cũ thoát ra để đổi sang ngôn ngữ mới
+                if !appleQueue.contains(where: { $0.sourceCode == liveAppleSessionSource }) {
+                    sessionJobWaiter?.resume()
+                    sessionJobWaiter = nil
+                }
+                return
+            }
+        }
+
+        guard !isWaitingForAppleSessionWake else { return }
         isWaitingForAppleSessionWake = true
         appleWakeSignal.send(next.sourceCode)
 
-        // Bảo hiểm chống kẹt nếu SwiftUI chưa kịp gắn .translationTask trong 1.8 giây
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
             guard let self = self else { return }
-            if self.isWaitingForAppleSessionWake && !self.isConsumingAppleSession {
+            if self.isWaitingForAppleSessionWake && !self.hasLiveAppleSession {
                 self.isWaitingForAppleSessionWake = false
                 if !self.appleQueue.isEmpty {
-                    self.kickNextAppleJobIfNeeded()
+                    self.notifyOrWakeAppleWorker()
                 }
             }
         }
@@ -416,75 +498,191 @@ final class TranslationCoordinator: ObservableObject {
 
     #if canImport(Translation)
     @available(iOS 18.0, *)
-    func consumeAppleQueue(session: TranslationSession, configuredSource: String) async {
+    func runPersistentAppleSessionLoop(session: TranslationSession, configuredSource: String) async {
         isWaitingForAppleSessionWake = false
-        guard !isConsumingAppleSession else { return }
-        isConsumingAppleSession = true
+        sessionJobWaiter?.resume()
+        sessionJobWaiter = nil
+
+        hasLiveAppleSession = true
+        liveAppleSessionSource = configuredSource
+
         defer {
-            isConsumingAppleSession = false
+            sessionJobWaiter?.resume()
+            sessionJobWaiter = nil
+            if liveAppleSessionSource == configuredSource {
+                hasLiveAppleSession = false
+                liveAppleSessionSource = ""
+            }
             if !appleQueue.isEmpty {
                 Task { @MainActor [weak self] in
-                    self?.kickNextAppleJobIfNeeded()
+                    self?.notifyOrWakeAppleWorker()
                 }
             }
         }
 
-        while let idx = appleQueue.firstIndex(where: { $0.sourceCode == configuredSource }) {
-            let job = appleQueue.remove(at: idx)
-            switch job.payload {
-            case .prepare(let promise):
-                do {
-                    try await session.prepareTranslation()
-                    promise.succeed()
-                } catch {
-                    promise.fail(error)
-                }
+        while !Task.isCancelled {
+            while let idx = appleQueue.firstIndex(where: { $0.sourceCode == configuredSource }) {
+                let job = appleQueue.remove(at: idx)
+                await executeSingleAppleJob(job, on: session)
+            }
 
-            case .batch(let texts, let promise):
-                do {
-                    let requests = texts.enumerated().map { offset, str in
-                        TranslationSession.Request(sourceText: str, clientIdentifier: "\(offset)")
-                    }
-                    let responses = try await session.translations(from: requests)
-                    promise.succeed(responses.map(\.targetText))
-                } catch {
-                    promise.fail(error)
+            if let other = appleQueue.first, other.sourceCode != configuredSource {
+                break
+            }
+
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    self.sessionJobWaiter?.resume()
+                    self.sessionJobWaiter = cont
                 }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.sessionJobWaiter?.resume()
+                    self?.sessionJobWaiter = nil
+                }
+            }
+
+            if Task.isCancelled { break }
+            if appleQueue.firstIndex(where: { $0.sourceCode == configuredSource }) == nil,
+               !appleQueue.isEmpty {
+                break
+            }
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private func executeSingleAppleJob(_ job: QueuedAppleJob, on session: TranslationSession) async {
+        switch job.payload {
+        case .prepare(let promise):
+            do {
+                try await session.prepareTranslation()
+                promise.succeed()
+            } catch {
+                promise.fail(error)
+            }
+
+        case .batch(let texts, let promise):
+            do {
+                let requests = texts.enumerated().map { offset, str in
+                    TranslationSession.Request(sourceText: str, clientIdentifier: "\(offset)")
+                }
+                let responses = try await session.translations(from: requests)
+                var ordered = texts
+                for (pos, resp) in responses.enumerated() {
+                    if let idStr = resp.clientIdentifier, let idx = Int(idStr), idx >= 0 && idx < ordered.count {
+                        ordered[idx] = resp.targetText
+                    } else if pos < ordered.count {
+                        ordered[pos] = resp.targetText
+                    }
+                }
+                promise.succeed(ordered)
+            } catch {
+                // Cô lập lỗi từng ô thoại: Nếu cả trang bị văng lỗi chỉ vì 1 ô chứa ký tự lạ/ngoại ngữ khác, dịch lẻ từng ô để cứu toàn bộ trang!
+                if texts.count > 1 {
+                    var perBubble = texts
+                    var anySucceeded = false
+                    for (i, single) in texts.enumerated() {
+                        if let resp = try? await session.translate(single) {
+                            perBubble[i] = resp.targetText
+                            anySucceeded = true
+                        }
+                    }
+                    if anySucceeded {
+                        promise.succeed(perBubble)
+                        return
+                    }
+                }
+                promise.fail(error)
             }
         }
     }
     #endif
 
-    // MARK: - Google Dịch GTX (Không cần API key, hỗ trợ iOS 16/17 và dự phòng nhanh)
+    // MARK: - Google Dịch GTX gộp lô + Tự thử lại + Cô lập lỗi từng câu (Không bao giờ chết cả trang vì 1 câu!)
 
     private func translateViaGoogleGTX(texts: [String], sourceCode: String) async throws -> [String] {
-        try await withThrowingTaskGroup(of: (Int, String).self) { group in
-            var results = Array(repeating: "", count: texts.count)
-            var nextIndex = 0
-            let maxConcurrent = 5
+        guard !texts.isEmpty else { return [] }
 
-            func addNextTask() {
-                guard nextIndex < texts.count else { return }
-                let idx = nextIndex
-                let sourceText = texts[idx]
-                nextIndex += 1
-                group.addTask {
-                    let translated = try await Self.fetchSingleGoogleGTX(text: sourceText, sl: sourceCode)
-                    return (idx, translated)
+        // Làm phẳng ký tự xuống dòng bên trong từng ô để ghép nhiều ô thành 1 request duy nhất (tránh bị Google chặn 429 khi cuộn nhanh!)
+        let sanitized = texts.map {
+            $0.replacingOccurrences(of: "\r", with: " ")
+              .replacingOccurrences(of: "\n", with: " ")
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var chunks: [[Int]] = []
+        var currentChunk: [Int] = []
+        var currentLen = 0
+
+        for (idx, line) in sanitized.enumerated() {
+            if !currentChunk.isEmpty && (currentLen + line.count > 850 || currentChunk.count >= 14) {
+                chunks.append(currentChunk)
+                currentChunk = [idx]
+                currentLen = line.count
+            } else {
+                currentChunk.append(idx)
+                currentLen += line.count + 1
+            }
+        }
+        if !currentChunk.isEmpty {
+            chunks.append(currentChunk)
+        }
+
+        var finalOutputs = texts
+        var totalSucceeded = 0
+        var lastError: Error? = nil
+
+        for chunkIndices in chunks {
+            let joinedQuery = chunkIndices.map { sanitized[$0] }.joined(separator: "\n")
+            do {
+                let translatedBlock = try await Self.fetchGoogleGTXWithRetry(text: joinedQuery, sl: sourceCode)
+                let splitLines = translatedBlock.components(separatedBy: "\n")
+                if splitLines.count == chunkIndices.count {
+                    for (offset, origIdx) in chunkIndices.enumerated() {
+                        let piece = splitLines[offset].trimmingCharacters(in: .whitespacesAndNewlines)
+                        finalOutputs[origIdx] = piece.isEmpty ? texts[origIdx] : piece
+                    }
+                    totalSucceeded += chunkIndices.count
+                    continue
+                }
+            } catch {
+                lastError = error
+            }
+
+            // Dự phòng dịch từng ô nếu Google gộp dòng hoặc nghẽn cục bộ
+            for origIdx in chunkIndices {
+                do {
+                    let singleOut = try await Self.fetchGoogleGTXWithRetry(text: sanitized[origIdx], sl: sourceCode)
+                    finalOutputs[origIdx] = singleOut
+                    totalSucceeded += 1
+                } catch {
+                    lastError = error
+                    finalOutputs[origIdx] = texts[origIdx]
                 }
             }
-
-            for _ in 0..<min(maxConcurrent, texts.count) {
-                addNextTask()
-            }
-
-            for try await (idx, translated) in group {
-                results[idx] = translated
-                addNextTask()
-            }
-
-            return results
         }
+
+        if totalSucceeded == 0, let err = lastError {
+            throw err
+        }
+        return finalOutputs
+    }
+
+    nonisolated private static func fetchGoogleGTXWithRetry(text: String, sl: String) async throws -> String {
+        var lastErr: Error = URLError(.cannotConnectToHost)
+        let delays: [UInt64] = [0, 380_000_000, 900_000_000]
+
+        for (attempt, delayNs) in delays.enumerated() {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            do {
+                return try await fetchSingleGoogleGTX(text: text, sl: sl)
+            } catch {
+                lastErr = error
+            }
+        }
+        throw lastErr
     }
 
     nonisolated private static func fetchSingleGoogleGTX(text: String, sl: String) async throws -> String {
@@ -522,7 +720,7 @@ final class TranslationCoordinator: ObservableObject {
     }
 }
 
-// MARK: - View ẩn kích hoạt .translationTask của iOS 18+
+// MARK: - View ẩn giữ phiên .translationTask luôn mở và sẵn sàng trên iOS 18+
 
 #if canImport(Translation)
 @available(iOS 18.0, *)
@@ -542,13 +740,13 @@ struct AppleTranslationHostView: View {
                         source: Locale.Language(identifier: requestedSource),
                         target: Locale.Language(identifier: "vi")
                     )
-                } else {
+                } else if !coordinator.hasLiveAppleSession {
                     configuration?.invalidate()
                 }
             }
             .translationTask(configuration) { session in
                 guard !activeSource.isEmpty else { return }
-                await coordinator.consumeAppleQueue(session: session, configuredSource: activeSource)
+                await coordinator.runPersistentAppleSessionLoop(session: session, configuredSource: activeSource)
             }
     }
 }
