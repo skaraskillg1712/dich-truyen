@@ -5,12 +5,12 @@ struct MainTabView: View {
     @EnvironmentObject private var translationCoordinator: TranslationCoordinator
     @EnvironmentObject private var libraryStore: OfflineLibraryStore
 
-    @StateObject private var browserVM = BrowserViewModel()
+    @StateObject private var tabManager = BrowserTabManager()
     @State private var selectedTab: Int = 0
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            BrowserScreen(viewModel: browserVM)
+            BrowserScreen(tabManager: tabManager)
                 .tabItem {
                     Label("Đọc Web", systemImage: "globe")
                 }
@@ -29,7 +29,7 @@ struct MainTabView: View {
                 }
                 .tag(2)
 
-            SettingsScreen(browserVM: browserVM)
+            SettingsScreen(tabManager: tabManager)
                 .tabItem {
                     Label("Cài Đặt", systemImage: "gearshape.fill")
                 }
@@ -43,7 +43,7 @@ struct MainTabView: View {
             #endif
         }
         .onAppear {
-            browserVM.attach(
+            tabManager.attachDependencies(
                 coordinator: translationCoordinator,
                 settings: settings,
                 library: libraryStore

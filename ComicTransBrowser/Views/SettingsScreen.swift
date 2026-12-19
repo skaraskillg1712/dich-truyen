@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SettingsScreen: View {
-    @ObservedObject var browserVM: BrowserViewModel
+    @ObservedObject var tabManager: BrowserTabManager
     @EnvironmentObject private var settings: AppSettingsStore
     @EnvironmentObject private var translationCoordinator: TranslationCoordinator
 
@@ -81,7 +81,7 @@ struct SettingsScreen: View {
                     Text("Mẹo: Bạn cũng có thể vào Cài đặt của iPhone → Ứng dụng → Dịch thuật (Translate) → Ngôn ngữ đã tải về để tải sẵn Tiếng Việt, Trung, Hàn, Nhật, Anh.")
                 }
 
-                Section("Tự động Dịch & Tự động Lưu") {
+                Section {
                     Toggle("Tự động dịch đón đầu khi cuộn trang", isOn: $settings.autoTranslateOnScroll)
 
                     Toggle("Tự động lưu chương vào Kho Offline khi dịch xong", isOn: $settings.autoSaveTranslatedChapter)
@@ -95,7 +95,19 @@ struct SettingsScreen: View {
                         Text("500 trang").tag(500)
                     }
 
-                    Toggle("Nhớ trang truyện đang đọc dở khi mở lại App", isOn: $settings.rememberLastURL)
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundColor(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Đang bảo vệ tự động \(tabManager.tabs.count) Tab trình duyệt")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Luôn lưu URL & vị trí cuộn qua mọi lần tắt, văng hay cập nhật App (chỉ xóa khi bạn tự bấm đóng Tab).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Tự động Dịch, Lưu & Bảo vệ Tab")
                 }
 
                 Section("Hiển thị & Trình duyệt") {
@@ -103,7 +115,7 @@ struct SettingsScreen: View {
                         get: { settings.adBlockEnabled },
                         set: { newVal in
                             settings.adBlockEnabled = newVal
-                            browserVM.refreshAdBlocker(enabled: newVal)
+                            tabManager.refreshAllAdBlockers(enabled: newVal)
                         }
                     ))
 
@@ -115,10 +127,13 @@ struct SettingsScreen: View {
                                 .foregroundColor(.secondary)
                         }
                         Slider(value: $settings.fontScale, in: 0.75...1.45, step: 0.05)
+                            .onChange(of: settings.fontScale) { _ in
+                                tabManager.syncAllJSConfigs()
+                            }
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Trang chủ mặc định khi mở App")
+                        Text("Trang chủ mặc định khi mở Tab mới")
                             .font(.caption)
                             .foregroundColor(.secondary)
                         TextField("https://...", text: $settings.homeURL)
@@ -131,7 +146,7 @@ struct SettingsScreen: View {
                 Section("Bộ nhớ đệm") {
                     Button(role: .destructive) {
                         translationCoordinator.clearCaches()
-                        alertMessage = "Đã xóa sạch bộ nhớ đệm ảnh và bản dịch tạm thời."
+                        alertMessage = "Đã xóa sạch bộ nhớ đệm ảnh và bản dịch tạm thời (các Tab đang mở vẫn được giữ nguyên)."
                     } label: {
                         Label("Xóa bộ nhớ đệm dịch & ảnh", systemImage: "trash")
                     }

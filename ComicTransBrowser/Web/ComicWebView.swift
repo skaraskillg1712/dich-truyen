@@ -16,10 +16,13 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 }
 
 @MainActor
-final class BrowserViewModel: NSObject, ObservableObject {
-    @Published var addressText: String = ""
-    @Published var currentURLString: String = ""
-    @Published var pageTitle: String = "Trình duyệt Dịch Truyện"
+final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
+    let id: UUID
+
+    @Published var addressText: String
+    @Published var currentURLString: String
+    @Published var pageTitle: String
+    @Published var lastKnownScrollY: Double
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
     @Published var isLoading: Bool = false
@@ -33,7 +36,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
     @Published var lastEngineLabel: String = "Offline"
     @Published var isSavingChapter: Bool = false
 
-    /// Trạng thái chế độ Rảnh Tay: Tự Cuộn & Tự Lật Trang -> Dịch -> Gom Lưu Vào 1 Bộ
     @Published var isAutoPilotRunning: Bool = false
     @Published var autoPilotStatusText: String? = nil
     @Published var sessionTotalSavedPages: Int = 0
@@ -44,17 +46,37 @@ final class BrowserViewModel: NSObject, ObservableObject {
     weak var settingsStore: AppSettingsStore?
     weak var libraryStore: OfflineLibraryStore?
 
+    /// Gọi về BrowserTabManager để lưu bền vững xuống ổ cứng mỗi khi URL, tiêu đề hoặc vị trí cuộn thay đổi
+    var onPersistTabState: ((_ tabID: UUID, _ url: String, _ title: String, _ scrollY: Double, _ immediate: Bool) -> Void)?
+    /// Khi người dùng mở liên kết sang Tab mới (có thể chuyển ngay sang Tab mới hoặc mở ngầm)
+    var onRequestOpenNewTab: ((_ url: String, _ switchToNew: Bool) -> Void)?
+
     private var kvoObservations: [NSKeyValueObservation] = []
     private var hasLoadedInitialPage = false
+    private var pendingRestoreScrollY: Double?
     private var allowNextCrossDomainLoadUntil: Date = .distantPast
     private var lastAutoSavedNormalizedURL: String = ""
 
-    // Bộ nhớ phiên cày rảnh tay (gom nhiều trang lật liên tiếp vào chung 1 OfflineChapter)
     private var activeSessionChapterID: UUID? = nil
     private var sessionSavedImageURLs: Set<String> = []
     private var sessionVisitedPageURLs: Set<String> = []
     private var consecutiveStallSteps: Int = 0
     private var autoPilotGeneration: Int = 0
+
+    init(
+        tabID: UUID,
+        initialURL: String,
+        initialTitle: String = "Tab mới",
+        initialScrollY: Double = 0
+    ) {
+        self.id = tabID
+        self.addressText = initialURL
+        self.currentURLString = initialURL
+        self.pageTitle = initialTitle.isEmpty ? "Đang tải..." : initialTitle
+        self.lastKnownScrollY = initialScrollY
+        self.pendingRestoreScrollY = initialScrollY > 15 ? initialScrollY : nil
+        super.init()
+    }
 
     func attach(
         coordinator: TranslationCoordinator,
@@ -65,6 +87,19 @@ final class BrowserViewModel: NSObject, ObservableObject {
         self.settingsStore = settings
         self.libraryStore = library
         syncJSConfig()
+    }
+
+    /// Thu hồi WKWebView khi tab ở dưới nền lâu hoặc máy thiếu RAM (nhưng vẫn giữ nguyên URL & vị trí cuộn để khôi phục!)
+    func hibernateWebView() {
+        stopAutoPilot()
+        kvoObservations.removeAll()
+        webView?.stopLoading()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "comicTrans")
+        webView?.navigationDelegate = nil
+        webView?.uiDelegate = nil
+        webView = nil
+        hasLoadedInitialPage = false
+        pendingRestoreScrollY = lastKnownScrollY > 15 ? lastKnownScrollY : nil
     }
 
     func ensureWebViewCreated() -> WKWebView {
@@ -110,15 +145,27 @@ final class BrowserViewModel: NSObject, ObservableObject {
 
         if !hasLoadedInitialPage {
             hasLoadedInitialPage = true
-            let savedLast = settingsStore?.lastVisitedURL ?? ""
-            let remember = settingsStore?.rememberLastURL ?? true
-            let startURL = (remember && !savedLast.isEmpty)
-                ? savedLast
-                : (settingsStore?.homeURL ?? "https://m.baozimh.com")
-            loadInput(startURL)
+            // Luôn ưu tiên đúng URL đã lưu của chính Tab này (đã nạp từ ổ cứng ngay từ init, không bao giờ bị mất!)
+            let restoreURL = currentURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackHome = settingsStore?.homeURL ?? "https://m.baozimh.com"
+            loadInitialOrRestoredURL(restoreURL.isEmpty ? fallbackHome : restoreURL)
         }
 
         return wv
+    }
+
+    private func loadInitialOrRestoredURL(_ rawURL: String) {
+        guard let url = URL(string: rawURL) ?? URL(string: "https://m.baozimh.com"),
+              let wv = webView else { return }
+        allowNextCrossDomainLoadUntil = Date().addingTimeInterval(8.0)
+        addressText = url.absoluteString
+        currentURLString = url.absoluteString
+        wv.load(URLRequest(url: url))
+    }
+
+    private func notifyPersist(immediate: Bool) {
+        guard !currentURLString.isEmpty, currentURLString != "about:blank" else { return }
+        onPersistTabState?(id, currentURLString, pageTitle, lastKnownScrollY, immediate)
     }
 
     private func setupObservers(for wv: WKWebView) {
@@ -138,18 +185,26 @@ final class BrowserViewModel: NSObject, ObservableObject {
         })
         kvoObservations.append(wv.observe(\.title, options: [.new]) { [weak self] view, _ in
             Task { @MainActor in
-                if let t = view.title, !t.isEmpty {
-                    self?.pageTitle = t
+                guard let self = self else { return }
+                if let t = view.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                    self.pageTitle = t
+                    self.notifyPersist(immediate: false)
                 }
             }
         })
         kvoObservations.append(wv.observe(\.url, options: [.new]) { [weak self] view, _ in
             Task { @MainActor in
-                if let u = view.url?.absoluteString, !u.isEmpty {
-                    self?.currentURLString = u
-                    self?.addressText = u
+                guard let self = self else { return }
+                if let u = view.url?.absoluteString, !u.isEmpty, u != "about:blank" {
+                    let urlChanged = (u != self.currentURLString)
+                    self.currentURLString = u
+                    self.addressText = u
+                    if urlChanged && self.pendingRestoreScrollY == nil {
+                        self.lastKnownScrollY = 0
+                    }
                     if u.hasPrefix("http") {
-                        self?.settingsStore?.lastVisitedURL = u
+                        self.settingsStore?.lastVisitedURL = u
+                        self.notifyPersist(immediate: true)
                     }
                 }
             }
@@ -171,6 +226,8 @@ final class BrowserViewModel: NSObject, ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         stopAutoPilot()
+        pendingRestoreScrollY = nil
+        lastKnownScrollY = 0
 
         let targetURL: URL?
         if let direct = URL(string: trimmed), let scheme = direct.scheme,
@@ -188,22 +245,27 @@ final class BrowserViewModel: NSObject, ObservableObject {
         let wv = ensureWebViewCreated()
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(6.0)
         addressText = url.absoluteString
+        currentURLString = url.absoluteString
+        notifyPersist(immediate: true)
         wv.load(URLRequest(url: url))
     }
 
     func goBack() {
         stopAutoPilot()
+        pendingRestoreScrollY = nil
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
         webView?.goBack()
     }
 
     func goForward() {
         stopAutoPilot()
+        pendingRestoreScrollY = nil
         allowNextCrossDomainLoadUntil = Date().addingTimeInterval(3.0)
         webView?.goForward()
     }
 
     func reload() {
+        pendingRestoreScrollY = lastKnownScrollY > 15 ? lastKnownScrollY : nil
         webView?.reload()
     }
 
@@ -239,7 +301,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
     func startAutoPilot() {
         autoPilotGeneration += 1
         isAutoPilotRunning = true
-        // Giữ màn hình iPhone không tự tắt khóa máy khi người dùng đang bận tay để máy tự cày!
         UIApplication.shared.isIdleTimerDisabled = true
 
         activeSessionChapterID = nil
@@ -412,8 +473,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Vòng lặp Cày Rảnh Tay: Lưu trang vừa dịch -> Tự bấm sang Ảnh mới / Trang mới
-
     fileprivate func handleAutoPilotStepFinished() async {
         guard isAutoPilotRunning, let store = libraryStore else { return }
         let gen = autoPilotGeneration
@@ -485,15 +544,12 @@ final class BrowserViewModel: NSObject, ObservableObject {
             return
         }
 
-        // Bấm sang Ảnh mới / Trang tiếp theo
         autoPilotStatusText = "Đã lưu \(sessionTotalSavedPages) trang • Đang tự chuyển sang ảnh/trang kế..."
         let advanceOutcome = await requestJSAdvanceToNextPage()
         guard isAutoPilotRunning, gen == autoPilotGeneration else { return }
 
         switch advanceOutcome {
         case "navigating":
-            // Trang web đang mở URL trang ảnh tiếp theo -> didFinish sẽ tự chạy tiếp.
-            // Đặt thêm đồng hồ bảo hiểm 5.5s phòng trường hợp web dùng History pushState (SPA không gọi didFinish)
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 5_500_000_000)
                 guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
@@ -506,7 +562,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
             }
 
         case "clicked_in_page":
-            // Web đổi ảnh ngay tại chỗ (bấm vào ảnh đổi sang ảnh 2, 3...) -> đợi 1.2s cho ảnh mới nạp rồi quét tiếp!
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_250_000_000)
                 guard let self = self, self.isAutoPilotRunning, self.autoPilotGeneration == gen else { return }
@@ -545,8 +600,6 @@ final class BrowserViewModel: NSObject, ObservableObject {
         return "no_next_found"
     }
 
-    // MARK: - So sánh tên miền gốc (Root Domain)
-
     fileprivate static func rootDomain(of host: String) -> String {
         let parts = host.lowercased().split(separator: ".").map(String.init)
         guard parts.count > 2 else { return parts.joined(separator: ".") }
@@ -572,9 +625,20 @@ final class BrowserViewModel: NSObject, ObservableObject {
     }
 }
 
-// MARK: - WKNavigationDelegate & WKUIDelegate
+// MARK: - WKNavigationDelegate & WKUIDelegate (Có thêm tự phục hồi khi WebContent bị iOS thu hồi RAM!)
 
 extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // Nếu iOS giải phóng tiến trình ngầm của WebView vì thiếu RAM -> Tự khôi phục lại đúng trang & vị trí đang đọc!
+        pendingRestoreScrollY = lastKnownScrollY > 15 ? lastKnownScrollY : nil
+        if let url = URL(string: currentURLString), currentURLString.hasPrefix("http") {
+            allowNextCrossDomainLoadUntil = Date().addingTimeInterval(6.0)
+            webView.load(URLRequest(url: url))
+        } else {
+            webView.reload()
+        }
+    }
 
     func webView(
         _ webView: WKWebView,
@@ -659,9 +723,35 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         zapAdMode = false
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let u = webView.url?.absoluteString, u.hasPrefix("http") {
+            currentURLString = u
+            addressText = u
+            notifyPersist(immediate: true)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncJSConfig()
-        // Nếu đang ở chế độ Rảnh Tay, vừa lật sang trang/ảnh mới là tự động quét, dịch và gom nối tiếp ngay!
+
+        if let u = webView.url?.absoluteString, u.hasPrefix("http") {
+            currentURLString = u
+            addressText = u
+            if let t = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                pageTitle = t
+            }
+            notifyPersist(immediate: true)
+        }
+
+        // Khôi phục đúng vị trí cuộn đang đọc dở sau khi mở lại App / cập nhật App
+        if let restoreY = pendingRestoreScrollY {
+            pendingRestoreScrollY = nil
+            webView.evaluateJavaScript(
+                "window.__ComicTrans && window.__ComicTrans.restoreScrollY(\(Int(restoreY)));",
+                completionHandler: nil
+            )
+        }
+
         if isAutoPilotRunning {
             let gen = autoPilotGeneration
             Task { @MainActor [weak self] in
@@ -686,7 +776,8 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         let adBlockOn = settingsStore?.adBlockEnabled ?? true
 
         if !adBlockOn {
-            webView.load(URLRequest(url: targetURL))
+            // Khi tắt chặn quảng cáo, cho phép mở link sang một Tab mới trong trình duyệt của App!
+            onRequestOpenNewTab?(targetURL.absoluteString, true)
             return nil
         }
 
@@ -706,6 +797,57 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         }
         return nil
     }
+
+    func webView(
+        _ webView: WKWebView,
+        contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+        completionHandler: @escaping (UIContextMenuConfiguration?) -> Void
+    ) {
+        guard let linkURL = elementInfo.linkURL,
+              let scheme = linkURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            completionHandler(nil)
+            return
+        }
+
+        let urlStr = linkURL.absoluteString
+        let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] suggestedActions in
+            let openNewTab = UIAction(
+                title: "Mở trong Tab mới",
+                image: UIImage(systemName: "plus.square.on.square")
+            ) { _ in
+                self?.onRequestOpenNewTab?(urlStr, true)
+            }
+
+            let openBgTab = UIAction(
+                title: "Mở ngầm trong Tab mới",
+                image: UIImage(systemName: "plus.square.dashed")
+            ) { _ in
+                self?.onRequestOpenNewTab?(urlStr, false)
+                self?.showToast("📑 Đã mở ngầm trang vào Tab mới!")
+            }
+
+            let openHere = UIAction(
+                title: "Mở ngay tại Tab này",
+                image: UIImage(systemName: "safari")
+            ) { _ in
+                self?.loadInput(urlStr)
+            }
+
+            let copyLink = UIAction(
+                title: "Sao chép liên kết",
+                image: UIImage(systemName: "doc.on.doc")
+            ) { _ in
+                UIPasteboard.general.string = urlStr
+            }
+
+            return UIMenu(
+                title: linkURL.host ?? "",
+                children: [openNewTab, openBgTab, openHere, copyLink] + suggestedActions
+            )
+        }
+        completionHandler(config)
+    }
 }
 
 // MARK: - Nhận sự kiện từ JavaScript
@@ -719,6 +861,24 @@ extension BrowserViewModel: WKScriptMessageHandler {
         }
 
         switch msgType {
+        case "pageState":
+            if let u = body["url"] as? String, u.hasPrefix("http") {
+                currentURLString = u
+                addressText = u
+            }
+            if let t = body["title"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pageTitle = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if self.pendingRestoreScrollY == nil {
+                if let sy = body["scrollY"] as? Double {
+                    lastKnownScrollY = sy
+                } else if let syInt = body["scrollY"] as? Int {
+                    lastKnownScrollY = Double(syInt)
+                }
+            }
+            notifyPersist(immediate: false)
+            return
+
         case "stats":
             translatedCount = (body["doneCount"] as? Int) ?? 0
             pendingCount = (body["pendingCount"] as? Int) ?? 0
@@ -825,12 +985,33 @@ extension BrowserViewModel: WKScriptMessageHandler {
     }
 }
 
-struct ComicWebViewRepresentable: UIViewRepresentable {
-    @ObservedObject var viewModel: BrowserViewModel
+// MARK: - Khung hiển thị chuyển đổi mượt giữa nhiều Tab WebView mà không làm mất trạng thái DOM
 
-    func makeUIView(context: Context) -> WKWebView {
-        viewModel.ensureWebViewCreated()
+struct MultiTabWebViewContainer: UIViewRepresentable {
+    let activeWebView: WKWebView
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .systemBackground
+        embed(activeWebView, in: container)
+        return container
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ container: UIView, context: Context) {
+        if container.subviews.first !== activeWebView {
+            container.subviews.forEach { $0.removeFromSuperview() }
+            embed(activeWebView, in: container)
+        }
+    }
+
+    private func embed(_ wv: WKWebView, in container: UIView) {
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            wv.topAnchor.constraint(equalTo: container.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+    }
 }

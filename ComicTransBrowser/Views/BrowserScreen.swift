@@ -1,18 +1,36 @@
 import SwiftUI
 
 struct BrowserScreen: View {
+    @ObservedObject var tabManager: BrowserTabManager
+
+    var body: some View {
+        ActiveTabBrowserContentView(
+            tabManager: tabManager,
+            viewModel: tabManager.activeViewModel
+        )
+    }
+}
+
+private struct ActiveTabBrowserContentView: View {
+    @ObservedObject var tabManager: BrowserTabManager
     @ObservedObject var viewModel: BrowserViewModel
+
     @EnvironmentObject private var settings: AppSettingsStore
     @EnvironmentObject private var translationCoordinator: TranslationCoordinator
     @EnvironmentObject private var libraryStore: OfflineLibraryStore
 
     @State private var showBookmarksSheet = false
+    @State private var showTabsSheet = false
     @State private var showFontSheet = false
     @FocusState private var isAddressFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             topAddressBar
+
+            if tabManager.tabs.count > 1 {
+                quickTabStrip
+            }
 
             if viewModel.isLoading {
                 ProgressView(value: max(0.05, viewModel.estimatedProgress))
@@ -22,10 +40,20 @@ struct BrowserScreen: View {
 
             liveNotificationBars
 
-            ComicWebViewRepresentable(viewModel: viewModel)
+            MultiTabWebViewContainer(activeWebView: viewModel.ensureWebViewCreated())
                 .edgesIgnoringSafeArea(.horizontal)
 
             bottomComicControlDock
+        }
+        .onAppear {
+            tabManager.attachDependencies(
+                coordinator: translationCoordinator,
+                settings: settings,
+                library: libraryStore
+            )
+        }
+        .sheet(isPresented: $showTabsSheet) {
+            TabSwitcherSheetView(tabManager: tabManager)
         }
         .sheet(isPresented: $showBookmarksSheet) {
             BookmarksSheetView(
@@ -34,25 +62,104 @@ struct BrowserScreen: View {
                 onSelectURL: { selectedURL in
                     showBookmarksSheet = false
                     viewModel.loadInput(selectedURL)
+                },
+                onOpenInNewTab: { selectedURL in
+                    showBookmarksSheet = false
+                    tabManager.openNewTab(urlString: selectedURL, switchToNew: true)
                 }
             )
         }
         .sheet(isPresented: $showFontSheet) {
-            FontQuickSettingsSheet(viewModel: viewModel)
+            FontQuickSettingsSheet(tabManager: tabManager)
                 .presentationDetents([.height(295)])
         }
         .onChange(of: settings.autoTranslateOnScroll) { _ in
-            viewModel.syncJSConfig()
+            tabManager.syncAllJSConfigs()
         }
         .onChange(of: settings.fontScale) { _ in
-            viewModel.syncJSConfig()
+            tabManager.syncAllJSConfigs()
         }
         .onChange(of: settings.maxFontPx) { _ in
-            viewModel.syncJSConfig()
+            tabManager.syncAllJSConfigs()
         }
         .onChange(of: settings.fontStyleRaw) { _ in
-            viewModel.syncJSConfig()
+            tabManager.syncAllJSConfigs()
         }
+    }
+
+    // MARK: - Dải chuyển Tab nhanh nằm ngang (Tự hiện khi mở từ 2 Tab trở lên)
+
+    private var quickTabStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(tabManager.tabs) { tab in
+                        let isActive = (tab.id == tabManager.activeTabID)
+                        HStack(spacing: 5) {
+                            Button {
+                                isAddressFocused = false
+                                tabManager.selectTab(tab.id)
+                            } label: {
+                                Text(displayLabel(for: tab))
+                                    .font(.system(size: 11.5, weight: isActive ? .bold : .medium))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 138, alignment: .leading)
+                            }
+
+                            Button {
+                                tabManager.closeTab(tab.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .frame(width: 17, height: 17)
+                                    .background(
+                                        isActive
+                                            ? Color.white.opacity(0.24)
+                                            : Color.primary.opacity(0.08)
+                                    )
+                                    .clipShape(Circle())
+                            }
+                        }
+                        .padding(.leading, 10)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 5)
+                        .background(isActive ? Color.accentColor : Color(.secondarySystemBackground))
+                        .foregroundColor(isActive ? .white : .primary)
+                        .clipShape(Capsule())
+                        .id(tab.id)
+                    }
+
+                    Button {
+                        isAddressFocused = false
+                        tabManager.openNewTab(urlString: nil, switchToNew: true)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(width: 26, height: 26)
+                            .background(Color(.secondarySystemBackground))
+                            .foregroundColor(.accentColor)
+                            .clipShape(Circle())
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 5)
+            }
+            .background(Color(.systemBackground))
+            .onChange(of: tabManager.activeTabID) { newID in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func displayLabel(for tab: PersistedBrowserTab) -> String {
+        let cleanTitle = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty && cleanTitle != "Tab mới" && cleanTitle != "Đang tải..." {
+            return cleanTitle
+        }
+        let host = tab.shortHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        return host.isEmpty ? "Tab mới" : host
     }
 
     // MARK: - Dải thông báo tiến độ Tự cuộn / Đang lưu / Đã lưu thành công
@@ -135,16 +242,16 @@ struct BrowserScreen: View {
         }
     }
 
-    // MARK: - Thanh địa chỉ Web trên cùng
+    // MARK: - Thanh địa chỉ Web + Nút Thêm Tab (+) + Nút Danh sách Đa Tab [N] + Dấu trang
 
     private var topAddressBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button {
                 viewModel.goBack()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 28, height: 34)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .frame(width: 24, height: 34)
             }
             .disabled(!viewModel.canGoBack)
 
@@ -152,17 +259,17 @@ struct BrowserScreen: View {
                 viewModel.goForward()
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 26, height: 34)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .frame(width: 22, height: 34)
             }
             .disabled(!viewModel.canGoForward)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                TextField("Nhập link web truyện hoặc từ khóa...", text: $viewModel.addressText)
+                TextField("Nhập link truyện hoặc từ khóa...", text: $viewModel.addressText)
                     .font(.subheadline)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -191,35 +298,77 @@ struct BrowserScreen: View {
                     }
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .background(Color(.secondarySystemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
+            // Nút + Mở nhanh Tab mới (ấn giữ để Nhân đôi Tab đang đọc)
+            Button {
+                isAddressFocused = false
+                tabManager.openNewTab(urlString: nil, switchToNew: true)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 15, weight: .bold))
+                    .frame(width: 28, height: 34)
+            }
+            .contextMenu {
+                Button {
+                    tabManager.openNewTab(urlString: nil, switchToNew: true)
+                } label: {
+                    Label("Mở Tab mới (Trang chủ)", systemImage: "plus.square.fill")
+                }
+
+                Button {
+                    tabManager.duplicateTab(tabManager.activeTabID)
+                } label: {
+                    Label("Nhân đôi Tab đang đọc", systemImage: "doc.on.doc.fill")
+                }
+            }
+
+            // Nút [N] Quản lý toàn bộ các Tab đang mở (kiểu Safari)
+            Button {
+                isAddressFocused = false
+                showTabsSheet = true
+            } label: {
+                Text("\(tabManager.tabs.count)")
+                    .font(.system(size: 11.5, weight: .heavy, design: .rounded))
+                    .frame(width: 22, height: 22)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .stroke(
+                                tabManager.tabs.count > 1 ? Color.accentColor : Color.primary.opacity(0.75),
+                                lineWidth: 1.8
+                            )
+                    )
+                    .foregroundColor(tabManager.tabs.count > 1 ? .accentColor : .primary)
+                    .frame(width: 28, height: 34)
+            }
+
+            // Dấu trang Web truyện
             Button {
                 isAddressFocused = false
                 showBookmarksSheet = true
             } label: {
                 Image(systemName: "book.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 30, height: 34)
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 26, height: 34)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(Color(.systemBackground))
     }
 
-    // MARK: - Cụm điều khiển 2 tầng dưới đáy: Rõ ràng từng công tắc Bật/Tắt Tự dịch, Tự lưu, Tự cuộn & Lưu
+    // MARK: - Cụm điều khiển 2 tầng dưới đáy: Công tắc Bật/Tắt Tự dịch, Tự lưu, Tự cày & Lưu
 
     private var bottomComicControlDock: some View {
         VStack(spacing: 6) {
             // HÀNG 1: 3 Công tắc Bật / Tắt trực quan ngay trên màn hình
             HStack(spacing: 6) {
-                // 1. Bật / Tắt Tự dịch khi cuộn
                 Button {
                     settings.autoTranslateOnScroll.toggle()
-                    viewModel.syncJSConfig()
+                    tabManager.syncAllJSConfigs()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: settings.autoTranslateOnScroll ? "bolt.fill" : "bolt.slash")
@@ -235,7 +384,6 @@ struct BrowserScreen: View {
                     .clipShape(Capsule())
                 }
 
-                // 2. Nút Bật / Tắt Tự động Lưu chương khi dịch xong
                 Button {
                     settings.autoSaveTranslatedChapter.toggle()
                     viewModel.showToast(
@@ -258,7 +406,6 @@ struct BrowserScreen: View {
                     .clipShape(Capsule())
                 }
 
-                // 3. Nút Bật / Tắt Rảnh Tay: Tự Cuộn & Tự Lật Trang -> Dịch -> Gom Lưu lại
                 Button {
                     viewModel.toggleAutoPilot()
                 } label: {
@@ -340,7 +487,6 @@ struct BrowserScreen: View {
 
                 Spacer(minLength: 0)
 
-                // Dịch lại nhanh 1 chạm
                 Button {
                     viewModel.retranslateEntirePage()
                 } label: {
@@ -352,7 +498,6 @@ struct BrowserScreen: View {
                         .clipShape(Circle())
                 }
 
-                // Chỉnh Font & Cỡ chữ (Aa)
                 Button {
                     showFontSheet = true
                 } label: {
@@ -364,14 +509,13 @@ struct BrowserScreen: View {
                         .clipShape(Circle())
                 }
 
-                // Khiên chặn Quảng cáo & Chạm ẩn banner
                 Menu {
                     Toggle("Khóa nhảy trang & Chặn quảng cáo", isOn: Binding(
                         get: { settings.adBlockEnabled },
                         set: { newVal in
                             settings.adBlockEnabled = newVal
-                            viewModel.refreshAdBlocker(enabled: newVal)
-                            viewModel.syncJSConfig()
+                            tabManager.refreshAllAdBlockers(enabled: newVal)
+                            tabManager.syncAllJSConfigs()
                         }
                     ))
 
@@ -406,7 +550,6 @@ struct BrowserScreen: View {
                         .clipShape(Circle())
                 }
 
-                // Ẩn / Hiện bản dịch Tiếng Việt
                 Button {
                     viewModel.toggleOverlays()
                 } label: {
@@ -418,7 +561,6 @@ struct BrowserScreen: View {
                         .clipShape(Circle())
                 }
 
-                // Menu Lưu ngay & Tùy chọn Tự sang ảnh / trang sau
                 Menu {
                     Button {
                         Task { await viewModel.saveCurrentChapterToOfflineLibrary(isAutoTriggered: false) }
@@ -471,7 +613,141 @@ struct BrowserScreen: View {
     }
 }
 
-// MARK: - Bảng quản lý Dấu trang Web Truyện
+// MARK: - Màn hình Quản lý Đa Tab (Tự lưu bền vững URL & Vị trí cuộn cho tới khi bấm Đóng)
+
+struct TabSwitcherSheetView: View {
+    @ObservedObject var tabManager: BrowserTabManager
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        tabManager.openNewTab(urlString: nil, switchToNew: true)
+                        dismiss()
+                    } label: {
+                        Label("Mở thêm Tab mới", systemImage: "plus.square.fill")
+                            .font(.body.weight(.semibold))
+                    }
+
+                    Button {
+                        tabManager.duplicateTab(tabManager.activeTabID)
+                        dismiss()
+                    } label: {
+                        Label("Nhân đôi Tab đang đọc", systemImage: "doc.on.doc.fill")
+                    }
+                }
+
+                Section {
+                    ForEach(Array(tabManager.tabs.enumerated()), id: \.element.id) { idx, tab in
+                        let isActive = (tab.id == tabManager.activeTabID)
+                        HStack(spacing: 10) {
+                            Button {
+                                tabManager.selectTab(tab.id)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Text("\(idx + 1)")
+                                        .font(.caption.weight(.heavy))
+                                        .frame(width: 24, height: 24)
+                                        .background(isActive ? Color.accentColor : Color(.secondarySystemBackground))
+                                        .foregroundColor(isActive ? .white : .secondary)
+                                        .clipShape(Circle())
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(tab.title.isEmpty ? "Tab mới" : tab.title)
+                                                .font(.subheadline.weight(isActive ? .bold : .medium))
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+
+                                            if isActive {
+                                                Text("Đang xem")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.accentColor.opacity(0.16))
+                                                    .foregroundColor(.accentColor)
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+
+                                        Text(subtitleText(for: tab))
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer(minLength: 4)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button {
+                                tabManager.closeTab(tab.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 20))
+                                    .foregroundColor(.secondary)
+                                    .padding(.leading, 4)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 2)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                tabManager.closeTab(tab.id)
+                            } label: {
+                                Label("Đóng Tab", systemImage: "trash")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Các Tab đang mở (\(tabManager.tabs.count))")
+                } footer: {
+                    Text("Mọi Tab đều được tự động lưu xuống bộ nhớ máy (cả link lẫn vị trí đoạn đang đọc). Dù bạn thoát App, hết RAM hay cài bản cập nhật IPA mới cũng không bao giờ bị mất trang trừ khi bạn bấm ✕ đóng Tab.")
+                }
+
+                if tabManager.tabs.count > 1 {
+                    Section {
+                        Button(role: .destructive) {
+                            tabManager.closeAllOtherTabs(keeping: tabManager.activeTabID)
+                        } label: {
+                            Label("Đóng tất cả các Tab khác (chỉ giữ Tab đang xem)", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Quản lý Tab (\(tabManager.tabs.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        tabManager.openNewTab(urlString: nil, switchToNew: true)
+                        dismiss()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Xong") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func subtitleText(for tab: PersistedBrowserTab) -> String {
+        let host = tab.shortHost.isEmpty ? tab.urlString : tab.shortHost
+        if tab.scrollY > 40 {
+            return "\(host) • Đã lưu vị trí cuộn"
+        }
+        return host
+    }
+}
+
+// MARK: - Bảng quản lý Dấu trang Web Truyện (Hỗ trợ mở ở Tab hiện tại hoặc Tab mới)
 
 struct BookmarksSheetView: View {
     @EnvironmentObject private var libraryStore: OfflineLibraryStore
@@ -480,6 +756,7 @@ struct BookmarksSheetView: View {
     let currentTitle: String
     let currentURL: String
     let onSelectURL: (String) -> Void
+    let onOpenInNewTab: (String) -> Void
 
     var body: some View {
         NavigationStack {
@@ -494,24 +771,50 @@ struct BookmarksSheetView: View {
                     }
                 }
 
-                Section("Danh sách Web Truyện đã lưu") {
+                Section {
                     ForEach(libraryStore.bookmarks) { item in
-                        Button {
-                            onSelectURL(item.urlString)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .font(.body.weight(.medium))
-                                    .foregroundColor(.primary)
-                                    .lineLimit(1)
-                                Text(item.urlString)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
+                        HStack(spacing: 10) {
+                            Button {
+                                onSelectURL(item.urlString)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                        .font(.body.weight(.medium))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Text(item.urlString)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.borderless)
+
+                            Button {
+                                onOpenInNewTab(item.urlString)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "plus.square.on.square")
+                                        .font(.caption.weight(.bold))
+                                    Text("Tab mới")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.14))
+                                .foregroundColor(.accentColor)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
                     .onDelete(perform: libraryStore.deleteBookmarks)
+                } header: {
+                    Text("Danh sách Web Truyện đã lưu")
+                } footer: {
+                    Text("Chạm vào tên web để mở ngay tại Tab hiện tại, hoặc bấm '+ Tab mới' để mở song song sang Tab khác.")
                 }
             }
             .navigationTitle("Dấu trang Truyện")
@@ -528,7 +831,7 @@ struct BookmarksSheetView: View {
 // MARK: - Bảng chỉnh nhanh Font chữ, Cỡ chữ & Trần chữ to nhất
 
 struct FontQuickSettingsSheet: View {
-    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var tabManager: BrowserTabManager
     @EnvironmentObject private var settings: AppSettingsStore
     @Environment(\.dismiss) private var dismiss
 
@@ -539,7 +842,7 @@ struct FontQuickSettingsSheet: View {
                     get: { settings.fontStyle },
                     set: {
                         settings.fontStyle = $0
-                        viewModel.syncJSConfig()
+                        tabManager.syncAllJSConfigs()
                     }
                 )) {
                     ForEach(ComicFontStyle.allCases) { style in

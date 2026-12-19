@@ -145,7 +145,7 @@ enum ComicScannerScript {
         fontScale: 0.95,
         maxFontPx: 15.0,
         fontFamily: "'Chalkboard SE', 'Arial Rounded MT Bold', -apple-system, sans-serif",
-        maxInflight: 3,
+        maxInflight: 2,
         inflightCount: 0,
         reqSeq: 0,
         queue: [],
@@ -156,7 +156,11 @@ enum ComicScannerScript {
         syncScheduled: false,
         autoPilotTimer: null,
         autoPilotBottomTicks: 0,
-        manualFinishNotifiedForUrl: ""
+        manualFinishNotifiedForUrl: "",
+        scrollSaveTimer: null,
+        userTouchedSinceLoad: false,
+        restoringUntilTs: 0,
+        restoreTargetY: 0
       };
 
       const AD_SNIPPETS = [
@@ -1141,12 +1145,38 @@ enum ComicScannerScript {
         }
       });
 
+      function scheduleReportPageState() {
+        if (state.scrollSaveTimer) clearTimeout(state.scrollSaveTimer);
+        state.scrollSaveTimer = setTimeout(() => {
+          const curY = Math.max(0, Math.round(window.scrollY || 0));
+          if (!state.userTouchedSinceLoad && Date.now() < state.restoringUntilTs && curY + 60 < state.restoreTargetY) {
+            return;
+          }
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({
+              type: "pageState",
+              url: location.href,
+              title: document.title || "",
+              scrollY: curY
+            });
+          }
+        }, 420);
+      }
+
+      window.addEventListener("touchstart", () => {
+        state.userTouchedSinceLoad = true;
+      }, { passive: true });
+
       window.addEventListener("scroll", () => {
         scheduleSyncAllPositions();
+        scheduleReportPageState();
         let doneCount = 0;
         state.tracked.forEach((rec) => { if (rec.status === "done") doneCount++; });
         checkManualScrollChapterCompletion(doneCount, state.queue.length + state.inflightCount);
       }, { passive: true });
+
+      window.addEventListener("popstate", scheduleReportPageState);
+      window.addEventListener("hashchange", scheduleReportPageState);
       window.addEventListener("resize", scheduleSyncAllPositions, { passive: true });
 
       function boot() {
@@ -1233,6 +1263,22 @@ enum ComicScannerScript {
             if (rec.layerEl) rec.layerEl.innerHTML = "";
           });
           this.translateVisibleNow();
+        },
+        restoreScrollY: function(targetY) {
+          const y = Number(targetY) || 0;
+          if (y <= 10) return;
+          state.userTouchedSinceLoad = false;
+          state.restoreTargetY = y;
+          state.restoringUntilTs = Date.now() + 2500;
+          const jump = () => {
+            if (state.userTouchedSinceLoad) return;
+            wakeLazyImagesNearViewport();
+            window.scrollTo(0, y);
+          };
+          jump();
+          setTimeout(jump, 450);
+          setTimeout(jump, 1150);
+          setTimeout(jump, 2150);
         },
         startAutoPilot: function() {
           startAutoPilotScroll();

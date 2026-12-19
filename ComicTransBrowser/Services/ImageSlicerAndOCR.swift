@@ -10,24 +10,38 @@ enum ImageSlicerAndOCR {
         let height: Int
     }
 
-    /// Chuẩn hóa hướng xoay EXIF (nếu có) về CGImage góc trên-trái chuẩn
+    /// Chuẩn hóa hướng xoay EXIF & thu gọn chiều ngang tối đa 1180px để chống tràn RAM văng App trên các trang ảnh PNG/WebP siêu nặng
     static func normalizedCGImage(from image: UIImage) -> CGImage? {
-        if image.imageOrientation == .up, let cg = image.cgImage {
+        let rawW = image.size.width * image.scale
+        let rawH = image.size.height * image.scale
+        guard rawW >= 24, rawH >= 24 else { return image.cgImage }
+
+        let maxAllowedWidth: CGFloat = 1180.0
+        if image.imageOrientation == .up, rawW <= maxAllowedWidth, let cg = image.cgImage {
             return cg
         }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-        let size = CGSize(
-            width: image.size.width * image.scale,
-            height: image.size.height * image.scale
+
+        let downscale = rawW > maxAllowedWidth ? (maxAllowedWidth / rawW) : 1.0
+        let targetSize = CGSize(
+            width: max(24, floor(rawW * downscale)),
+            height: max(24, floor(rawH * downscale))
         )
-        guard size.width >= 24, size.height >= 24 else { return image.cgImage }
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        let rendered = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
+
+        // Không dựng một bitmap khổng lồ cao quá 22.000px trong 1 lần vẽ duy nhất tránh đỉnh RAM
+        if targetSize.height > 22000, image.imageOrientation == .up, let cg = image.cgImage {
+            return cg
         }
-        return rendered.cgImage
+
+        return autoreleasepool {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+            let rendered = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+            return rendered.cgImage
+        }
     }
 
     /// Tính danh sách các lát cắt dọc với phần chồng mép rộng (~28% chiều ngang) để KHÔNG BAO GIỜ cắt đôi bong bóng thoại
@@ -38,7 +52,6 @@ enum ImageSlicerAndOCR {
         }
 
         let targetSliceH = min(max(Int(Double(imageWidth) * 1.55), 980), 1850)
-        // Chồng mép rộng (220px - 360px) đảm bảo mọi bong bóng thoại nằm ngay đường cắt đều xuất hiện nguyên vẹn 100% ở ít nhất 1 lát
         let overlap = min(max(Int(Double(imageWidth) * 0.28), 210), 360)
         let step = max(targetSliceH - overlap, 420)
 
@@ -61,7 +74,7 @@ enum ImageSlicerAndOCR {
         return slices
     }
 
-    /// Chạy Apple Vision OCR hoàn toàn Offline trên mọi lát ảnh (hỗ trợ cả ảnh dải dài lẫn ảnh web cắt lát mỏng sẵn)
+    /// Chạy Apple Vision OCR hoàn toàn Offline kèm autoreleasepool giải phóng RAM ngay sau từng lát cắt
     static func recognizeLines(
         in cgImage: CGImage,
         sourceLanguage: ComicSourceLanguage
@@ -75,16 +88,18 @@ enum ImageSlicerAndOCR {
             var rawLines: [OCRTextLine] = []
 
             for slice in slices {
-                let cropRect = CGRect(x: 0, y: slice.yOffset, width: width, height: slice.height)
-                guard let sliceCG = cgImage.cropping(to: cropRect) else { continue }
+                let sliceLines: [OCRTextLine] = try autoreleasepool {
+                    let cropRect = CGRect(x: 0, y: slice.yOffset, width: width, height: slice.height)
+                    guard let sliceCG = cgImage.cropping(to: cropRect) else { return [] }
 
-                let sliceLines = try recognizeSingleSlice(
-                    sliceCG: sliceCG,
-                    fullWidth: width,
-                    sliceYOffset: slice.yOffset,
-                    sliceHeight: slice.height,
-                    sourceLanguage: sourceLanguage
-                )
+                    return try recognizeSingleSlice(
+                        sliceCG: sliceCG,
+                        fullWidth: width,
+                        sliceYOffset: slice.yOffset,
+                        sliceHeight: slice.height,
+                        sourceLanguage: sourceLanguage
+                    )
+                }
                 rawLines.append(contentsOf: sliceLines)
             }
 
@@ -99,8 +114,6 @@ enum ImageSlicerAndOCR {
         sliceHeight: Int,
         sourceLanguage: ComicSourceLanguage
     ) throws -> [OCRTextLine] {
-        // Nếu trang web cắt ảnh truyện thành các dải băng ngang mỏng (ví dụ 800x110px),
-        // đệm thêm khoảng trắng trên/dưới để Apple Vision không bị bóp méo tỷ lệ khung hình dẫn đến bỏ sót chữ!
         let workingCG: CGImage
         let workingHeight: Int
         let topPad: Int
@@ -126,7 +139,6 @@ enum ImageSlicerAndOCR {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        // Bắt cả chữ nhỏ chú thích và tiếng thì thầm ngoài ô thoại
         request.minimumTextHeight = 0.004
 
         if let langs = sourceLanguage.visionRecognitionLanguages {
@@ -145,7 +157,6 @@ enum ImageSlicerAndOCR {
 
         for obs in observations {
             guard let candidate = obs.topCandidates(1).first else { continue }
-            // Chữ cách điệu / chữ nghiêng / chữ màu trong truyện tranh đôi khi chỉ đạt confidence ~0.13-0.24 dù nhận diện đúng
             guard candidate.confidence >= 0.12 else { continue }
 
             let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,7 +170,6 @@ enum ImageSlicerAndOCR {
             let ph = box.height * CGFloat(workingHeight)
 
             guard pw >= 5, ph >= 5 else { continue }
-            // Đảm bảo dòng chữ nằm trong vùng ảnh thực (không nằm ngoài phần đệm trắng)
             guard pyInSlice + ph > 0, pyInSlice < CGFloat(sliceHeight) else { continue }
 
             let clampedYInSlice = max(0, pyInSlice)
@@ -197,7 +207,6 @@ enum ImageSlicerAndOCR {
         }
         ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: paddedHeight))
-        // Hệ trục CGContext gốc Dưới-Trái
         let cgY = paddedHeight - drawYFromTop - sliceCG.height
         ctx.draw(sliceCG, in: CGRect(x: 0, y: cgY, width: width, height: sliceCG.height))
         return ctx.makeImage()
@@ -219,7 +228,6 @@ enum ImageSlicerAndOCR {
         return false
     }
 
-    /// Khử trùng lặp các dòng chữ nằm ở phần chồng mép (overlap) giữa 2 lát cắt liền kề
     private static func deduplicateSeamLines(_ lines: [OCRTextLine]) -> [OCRTextLine] {
         guard lines.count > 1 else { return lines }
 
