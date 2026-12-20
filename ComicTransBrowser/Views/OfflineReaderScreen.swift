@@ -136,7 +136,7 @@ struct OfflineLibraryScreen: View {
                 } else {
                     List {
                         ForEach(libraryStore.chapters) { chapter in
-                            NavigationLink(destination: OfflineChapterReaderView(chapterID: chapter.id)) {
+                            NavigationLink(value: chapter.id) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(chapter.title)
                                         .font(.body.weight(.semibold))
@@ -153,6 +153,9 @@ struct OfflineLibraryScreen: View {
                 }
             }
             .navigationTitle("Kho Truyện Offline")
+            .navigationDestination(for: UUID.self) { chapID in
+                OfflineChapterReaderView(chapterID: chapID)
+            }
         }
     }
 }

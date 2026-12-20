@@ -55,6 +55,10 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     var onPersistTabState: ((_ tabID: UUID, _ url: String, _ title: String, _ scrollY: Double, _ immediate: Bool) -> Void)?
     /// Khi người dùng mở liên kết sang Tab mới (có thể chuyển ngay sang Tab mới hoặc mở ngầm)
     var onRequestOpenNewTab: ((_ url: String, _ switchToNew: Bool) -> Void)?
+    /// Đồng bộ tiến độ Cày & Lưu ngầm sang thanh thông báo toàn ứng dụng (kể cả khi đang đọc ở Kho Offline!)
+    var onAutoPilotStateChanged: (() -> Void)?
+    /// Thông báo khi Cày & Lưu ngầm hoàn tất 100% để báo cho người dùng chuyển sang chạy Tập tiếp theo
+    var onAutoPilotCompleted: ((_ tabID: UUID, _ chapterID: UUID?, _ chapterTitle: String, _ pageCount: Int) -> Void)?
 
     private var kvoObservations: [NSKeyValueObservation] = []
     private var hasLoadedInitialPage = false
@@ -71,6 +75,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     private var maxReachedAutoPilotScrollY: Double = 0
     private var maxReachedAutoPilotPercent: Int = 0
     private var pendingResumeScrollYAfterLoad: Double? = nil
+    private var swiftAutoPilotHeartbeatTask: Task<Void, Never>? = nil
 
     init(
         tabID: UUID,
@@ -364,19 +369,38 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         syncJSConfig()
         let modeBadge = (settingsStore?.autoPilotMode ?? .scrollSinglePage).shortBadge
         autoPilotStatusText = "\(modeBadge) • Đang bắt đầu quét & dịch 100% ảnh..."
+        startSwiftAutoPilotHeartbeat()
+        onAutoPilotStateChanged?()
         webView?.evaluateJavaScript(
             "window.__ComicTrans && window.__ComicTrans.startAutoPilot(0);",
             completionHandler: nil
         )
     }
 
+    private func startSwiftAutoPilotHeartbeat() {
+        swiftAutoPilotHeartbeatTask?.cancel()
+        swiftAutoPilotHeartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 560_000_000)
+                guard !Task.isCancelled, let self = self, self.isAutoPilotRunning else { break }
+                self.webView?.evaluateJavaScript(
+                    "window.__ComicTrans && window.__ComicTrans.tickAutoPilot();",
+                    completionHandler: nil
+                )
+            }
+        }
+    }
+
     /// Tạm dừng tại chỗ: lưu lại chính xác URL, tọa độ cuộn & % đã quét xong để người dùng làm việc riêng, khi bấm Tiếp tục sẽ chạy tiếp đúng từ mốc đó!
     func pauseAutoPilot() {
         guard isAutoPilotRunning else { return }
         autoPilotGeneration += 1
+        swiftAutoPilotHeartbeatTask?.cancel()
+        swiftAutoPilotHeartbeatTask = nil
         isAutoPilotRunning = false
         isAutoPilotPaused = true
         autoPilotStatusText = nil
+        onAutoPilotStateChanged?()
         UIApplication.shared.isIdleTimerDisabled = false
 
         pausedCheckpointURL = currentURLString
@@ -427,6 +451,8 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         maxReachedAutoPilotScrollY = resumeY
         maxReachedAutoPilotPercent = resumePct
         autoPilotStatusText = "\(modeBadge) • Đang tiếp tục quét từ mốc \(resumePct)%..."
+        startSwiftAutoPilotHeartbeat()
+        onAutoPilotStateChanged?()
 
         let cleanCur = currentURLString.components(separatedBy: "#").first ?? currentURLString
         let cleanPaused = pausedCheckpointURL.components(separatedBy: "#").first ?? pausedCheckpointURL
@@ -460,6 +486,8 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
     func stopAutoPilot() {
         autoPilotGeneration += 1
+        swiftAutoPilotHeartbeatTask?.cancel()
+        swiftAutoPilotHeartbeatTask = nil
         isAutoPilotRunning = false
         isAutoPilotPaused = false
         autoPilotStatusText = nil
@@ -470,12 +498,12 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         maxReachedAutoPilotScrollY = 0
         maxReachedAutoPilotPercent = 0
         pendingResumeScrollYAfterLoad = nil
-        UIApplication.shared.isIdleTimerDisabled = false
 
         if let chapID = activeSessionChapterID {
             libraryStore?.removeChapterIfEmpty(chapterID: chapID)
         }
         activeSessionChapterID = nil
+        onAutoPilotStateChanged?()
 
         webView?.evaluateJavaScript(
             "window.__ComicTrans && window.__ComicTrans.stopAutoPilot();",
@@ -649,6 +677,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         // CHẾ ĐỘ 1: Truyện tải sẵn trên 1 trang dài (kéo từ trên xuống) -> Lưu trọn 1 chương duy nhất rồi DỪNG LẠI, TUYỆT ĐỐI KHÔNG SANG TRANG!
         if crawlMode == .scrollSinglePage {
             autoPilotStatusText = "CĐ1 • Đã dịch xong 100%! Đang lưu trọn chương (\(collected.items.count) ảnh)..."
+            onAutoPilotStateChanged?()
             do {
                 let saved = try await store.saveTranslatedChapter(
                     title: collected.title,
@@ -663,6 +692,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
                 sessionTotalSavedPages = saved.pages.count
                 stopAutoPilot()
                 showToast("🎉 Hoàn tất Chế độ 1! Đã dịch 100% & lưu trọn chương (\(saved.pages.count) trang Tiếng Việt) vào Kho Offline!")
+                onAutoPilotCompleted?(id, saved.id, saved.title, saved.pages.count)
             } catch {
                 stopAutoPilot()
                 showToast("Lỗi lưu chương: \(error.localizedDescription)")
@@ -709,8 +739,11 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         let maxPages = max(10, settingsStore?.autoPilotMaxPages ?? 150)
         if sessionTotalSavedPages >= maxPages {
             let total = sessionTotalSavedPages
+            let finishedChapID = activeSessionChapterID
+            let finishedTitle = store.chapters.first(where: { $0.id == finishedChapID })?.title ?? collected.title
             stopAutoPilot()
             showToast("🎉 Đã tự dịch & lưu đủ \(total) trang vào Kho Offline!")
+            onAutoPilotCompleted?(id, finishedChapID, finishedTitle, total)
             return
         }
 
@@ -722,12 +755,18 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
         if consecutiveStallSteps >= 2 {
             let total = sessionTotalSavedPages
+            let finishedChapID = activeSessionChapterID
+            let finishedTitle = store.chapters.first(where: { $0.id == finishedChapID })?.title ?? collected.title
             stopAutoPilot()
             showToast("🎉 Hoàn tất Chế độ 2! Đã tự lật trang, dịch & lưu trọn bộ \(total) trang vào Kho Offline!")
+            if total > 0 {
+                onAutoPilotCompleted?(id, finishedChapID, finishedTitle, total)
+            }
             return
         }
 
         autoPilotStatusText = "CĐ2 • Đã lưu \(sessionTotalSavedPages) trang • Đang tự bấm sang ảnh/trang kế tiếp..."
+        onAutoPilotStateChanged?()
         let advanceOutcome = await requestJSAdvanceToNextPage()
         guard isAutoPilotRunning, gen == autoPilotGeneration else { return }
 
@@ -760,9 +799,12 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
         default:
             let total = sessionTotalSavedPages
+            let finishedChapID = activeSessionChapterID
+            let finishedTitle = store.chapters.first(where: { $0.id == finishedChapID })?.title ?? collected.title
             stopAutoPilot()
             if total > 0 {
                 showToast("🎉 Đã tới trang cuối! Lưu trọn bộ \(total) trang Tiếng Việt trong Kho Offline.")
+                onAutoPilotCompleted?(id, finishedChapID, finishedTitle, total)
             } else {
                 showToast("Không tìm thấy ảnh truyện hoặc nút sang trang kế tiếp.")
             }
@@ -1132,6 +1174,7 @@ extension BrowserViewModel: WKScriptMessageHandler {
                     autoPilotStatusText = "\(modeBadge) • Đang kéo \(pct)% • Đã dịch \(done)/\(total) ảnh..."
                 }
             }
+            onAutoPilotStateChanged?()
             return
 
         case "autoPilotFinished":
@@ -1221,22 +1264,27 @@ extension BrowserViewModel: WKScriptMessageHandler {
 struct MultiTabWebViewContainer: UIViewRepresentable {
     let activeWebView: WKWebView
     let activeTabID: UUID
+    let isBrowserVisible: Bool
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView(frame: UIScreen.main.bounds)
         container.backgroundColor = .systemBackground
-        embed(activeWebView, in: container)
+        if isBrowserVisible {
+            embed(activeWebView, in: container)
+        }
         return container
     }
 
     func updateUIView(_ container: UIView, context: Context) {
-        if container.subviews.first !== activeWebView {
+        guard isBrowserVisible else { return }
+        if activeWebView.superview !== container {
             container.subviews.forEach { $0.removeFromSuperview() }
             embed(activeWebView, in: container)
         }
     }
 
     private func embed(_ wv: WKWebView, in container: UIView) {
+        wv.removeFromSuperview()
         wv.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(wv)
         NSLayoutConstraint.activate([
@@ -1247,5 +1295,53 @@ struct MultiTabWebViewContainer: UIViewRepresentable {
         ])
         container.setNeedsLayout()
         container.layoutIfNeeded()
+    }
+}
+
+// MARK: - Khung Neo Ngầm (Giữ WKWebView vẫn sống 100% tốc độ trong UIWindow khi người dùng chuyển qua tab Kho Offline đọc truyện!)
+
+struct BackgroundAutoPilotKeepAliveHostView: UIViewRepresentable {
+    let backgroundWebViews: [WKWebView]
+
+    func makeUIView(context: Context) -> UIView {
+        let host = UIView(frame: UIScreen.main.bounds)
+        host.backgroundColor = .clear
+        host.isUserInteractionEnabled = false
+        host.clipsToBounds = true
+        // Giữ alpha > 0 (0.015) nằm dưới lớp nền đục của TabView để iOS WebKit không đóng băng tiến trình cuộn & tải ảnh lazy-load!
+        host.alpha = 0.015
+        syncWebViews(in: host)
+        return host
+    }
+
+    func updateUIView(_ host: UIView, context: Context) {
+        syncWebViews(in: host)
+    }
+
+    private func syncWebViews(in host: UIView) {
+        for sub in host.subviews {
+            if !backgroundWebViews.contains(where: { $0 === sub }) {
+                sub.removeFromSuperview()
+            }
+        }
+
+        for wv in backgroundWebViews {
+            if wv.superview !== host {
+                wv.removeFromSuperview()
+                wv.translatesAutoresizingMaskIntoConstraints = false
+                host.addSubview(wv)
+                NSLayoutConstraint.activate([
+                    wv.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                    wv.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                    wv.topAnchor.constraint(equalTo: host.topAnchor),
+                    wv.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+                ])
+            }
+        }
+
+        if !backgroundWebViews.isEmpty {
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+        }
     }
 }

@@ -156,6 +156,8 @@ enum ComicScannerScript {
         zapBanner: null,
         syncScheduled: false,
         autoPilotTimer: null,
+        autoPilotActive: false,
+        lastAutoTickTs: 0,
         autoPilotBottomTicks: 0,
         maxAutoPilotScrollY: 0,
         maxAutoPilotPercent: 0,
@@ -1027,16 +1029,138 @@ enum ComicScannerScript {
         }
       }
 
+      function stepAutoPilotTick() {
+        if (!state.autoPilotActive) return;
+        const nowTs = Date.now();
+        if (nowTs - state.lastAutoTickTs < 360) return;
+        state.lastAutoTickTs = nowTs;
+
+        if (state.adBlock) sweepVisualAds();
+        wakeLazyImagesNearViewport();
+
+        const viewH = Math.max(window.innerHeight || 0, screen.height || 780);
+        const docH = Math.max(
+          document.documentElement.scrollHeight || 1,
+          (document.body && document.body.scrollHeight) || 1
+        );
+        const maxScroll = Math.max(1, docH - viewH);
+        const curY = Math.max(0, Math.round(window.scrollY || 0));
+        const rawPercent = Math.min(100, Math.round((curY / maxScroll) * 100));
+        state.maxAutoPilotScrollY = Math.max(state.maxAutoPilotScrollY, curY);
+        state.maxAutoPilotPercent = Math.max(state.maxAutoPilotPercent, rawPercent);
+        const percent = state.maxAutoPilotPercent;
+        const atBottom = (viewH + curY) >= (docH - 85);
+
+        if (!atBottom) {
+          state.autoPilotBottomTicks = 0;
+          const seenAudit = auditComicImages(true, true);
+          const allAudit = auditComicImages(false, false);
+          const blockingHere = seenAudit.loadingCount + seenAudit.untranslatedCount;
+
+          if (blockingHere > 0) {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+              window.webkit.messageHandlers.comicTrans.postMessage({
+                type: "autoPilotProgress",
+                phase: "waiting_viewport",
+                percent: percent,
+                scrollY: state.maxAutoPilotScrollY,
+                doneCount: allAudit.doneCount,
+                totalCount: Math.max(allAudit.totalComicCount, seenAudit.totalComicCount),
+                pendingCount: blockingHere
+              });
+            }
+            return;
+          }
+
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({
+              type: "autoPilotProgress",
+              phase: "scrolling",
+              percent: percent,
+              scrollY: state.maxAutoPilotScrollY,
+              doneCount: allAudit.doneCount,
+              totalCount: allAudit.totalComicCount,
+              pendingCount: state.queue.length + state.inflightCount
+            });
+          }
+
+          const stepPx = Math.max(240, Math.round(viewH * 0.65));
+          const targetY = Math.min(maxScroll, curY + stepPx);
+          window.scrollTo(0, targetY);
+          try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
+        } else {
+          wakeAllLazyImagesInDocument();
+          const refreshedDocH = Math.max(
+            document.documentElement.scrollHeight || 1,
+            (document.body && document.body.scrollHeight) || 1
+          );
+          if ((viewH + window.scrollY) < (refreshedDocH - 95)) {
+            state.autoPilotBottomTicks = 0;
+            const newMax = Math.max(1, refreshedDocH - viewH);
+            const nextY = Math.min(newMax, Math.round(window.scrollY + Math.max(240, viewH * 0.6)));
+            window.scrollTo(0, nextY);
+            try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
+            return;
+          }
+
+          const full = auditComicImages(false, true);
+          const remaining = full.loadingCount + full.untranslatedCount + state.queue.length + state.inflightCount;
+
+          if (remaining > 0) {
+            state.autoPilotBottomTicks = 0;
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+              window.webkit.messageHandlers.comicTrans.postMessage({
+                type: "autoPilotProgress",
+                phase: "waiting_final",
+                percent: 100,
+                scrollY: state.maxAutoPilotScrollY,
+                doneCount: full.doneCount,
+                totalCount: full.totalComicCount,
+                pendingCount: remaining
+              });
+            }
+            return;
+          }
+
+          state.autoPilotBottomTicks++;
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({
+              type: "autoPilotProgress",
+              phase: "verifying_done",
+              percent: 100,
+              scrollY: state.maxAutoPilotScrollY,
+              doneCount: full.doneCount,
+              totalCount: full.totalComicCount,
+              pendingCount: 0
+            });
+          }
+
+          if (state.autoPilotBottomTicks >= 3) {
+            stopAutoPilotScroll();
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+              window.webkit.messageHandlers.comicTrans.postMessage({
+                type: "autoPilotFinished",
+                pageUrl: location.href,
+                doneCount: full.doneCount,
+                totalCount: full.totalComicCount
+              });
+            }
+          }
+        }
+      }
+
       function startAutoPilotScroll(resumeFromScrollY) {
         stopAutoPilotScroll();
         state.autoTranslate = true;
+        state.autoPilotActive = true;
         state.autoPilotBottomTicks = 0;
+        state.lastAutoTickTs = 0;
 
         const resumeY = Number(resumeFromScrollY) || 0;
         if (resumeY > 15) {
-          // Nhảy thẳng về đúng mốc % vừa tạm dừng (kể cả khi người dùng vừa kéo lên đầu trang xem lại!)
           wakeLazyImagesNearViewport();
-          window.scrollTo({ top: resumeY, left: 0, behavior: "instant" });
+          window.scrollTo(0, resumeY);
+          try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
           state.maxAutoPilotScrollY = Math.max(state.maxAutoPilotScrollY, Math.round(resumeY));
         } else {
           state.maxAutoPilotScrollY = Math.max(0, Math.round(window.scrollY || 0));
@@ -1044,122 +1168,11 @@ enum ComicScannerScript {
         }
         wakeLazyImagesNearViewport();
 
-        state.autoPilotTimer = setInterval(() => {
-          if (state.adBlock) sweepVisualAds();
-          wakeLazyImagesNearViewport();
-
-          const docH = Math.max(
-            document.documentElement.scrollHeight || 1,
-            (document.body && document.body.scrollHeight) || 1
-          );
-          const maxScroll = Math.max(1, docH - window.innerHeight);
-          const curY = Math.max(0, Math.round(window.scrollY || 0));
-          const rawPercent = Math.min(100, Math.round((curY / maxScroll) * 100));
-          state.maxAutoPilotScrollY = Math.max(state.maxAutoPilotScrollY, curY);
-          state.maxAutoPilotPercent = Math.max(state.maxAutoPilotPercent, rawPercent);
-          const percent = state.maxAutoPilotPercent;
-          const atBottom = (window.innerHeight + window.scrollY) >= (docH - 85);
-
-          if (!atBottom) {
-            state.autoPilotBottomTicks = 0;
-            const seenAudit = auditComicImages(true, true);
-            const allAudit = auditComicImages(false, false);
-            const blockingHere = seenAudit.loadingCount + seenAudit.untranslatedCount;
-
-            if (blockingHere > 0) {
-              // Khóa chặt: Phải tải & dịch XONG 100% ảnh ở khung hình hiện tại rồi mới được cuộn xuống tiếp!
-              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-                window.webkit.messageHandlers.comicTrans.postMessage({
-                  type: "autoPilotProgress",
-                  phase: "waiting_viewport",
-                  percent: percent,
-                  scrollY: state.maxAutoPilotScrollY,
-                  doneCount: allAudit.doneCount,
-                  totalCount: Math.max(allAudit.totalComicCount, seenAudit.totalComicCount),
-                  pendingCount: blockingHere
-                });
-              }
-              return;
-            }
-
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-              window.webkit.messageHandlers.comicTrans.postMessage({
-                type: "autoPilotProgress",
-                phase: "scrolling",
-                percent: percent,
-                scrollY: state.maxAutoPilotScrollY,
-                doneCount: allAudit.doneCount,
-                totalCount: allAudit.totalComicCount,
-                pendingCount: state.queue.length + state.inflightCount
-              });
-            }
-
-            const stepPx = Math.max(240, Math.round(window.innerHeight * 0.65));
-            window.scrollBy({ top: stepPx, left: 0, behavior: "smooth" });
-          } else {
-            // Đã chạm đáy trang -> Đánh thức toàn bộ ảnh lazy còn sót trên toàn trang!
-            wakeAllLazyImagesInDocument();
-            const refreshedDocH = Math.max(
-              document.documentElement.scrollHeight || 1,
-              (document.body && document.body.scrollHeight) || 1
-            );
-            if ((window.innerHeight + window.scrollY) < (refreshedDocH - 95)) {
-              // Trang vừa dãn dài thêm do ảnh mới tải ra -> tiếp tục cuộn xuống!
-              state.autoPilotBottomTicks = 0;
-              window.scrollBy({ top: Math.max(240, Math.round(window.innerHeight * 0.6)), left: 0, behavior: "smooth" });
-              return;
-            }
-
-            const full = auditComicImages(false, true);
-            const remaining = full.loadingCount + full.untranslatedCount + state.queue.length + state.inflightCount;
-
-            if (remaining > 0) {
-              // TUYỆT ĐỐI KHÔNG ĐẾM NHỊP KẾT THÚC KHI VẪN CÒN DÙ CHỈ 1 ẢNH ĐANG TẢI HOẶC ĐANG DỊCH!
-              state.autoPilotBottomTicks = 0;
-              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-                window.webkit.messageHandlers.comicTrans.postMessage({
-                  type: "autoPilotProgress",
-                  phase: "waiting_final",
-                  percent: 100,
-                  scrollY: state.maxAutoPilotScrollY,
-                  doneCount: full.doneCount,
-                  totalCount: full.totalComicCount,
-                  pendingCount: remaining
-                });
-              }
-              return;
-            }
-
-            // Toàn bộ ảnh trên trang đã dịch xong 100% (remaining === 0) -> chờ ổn định 3 nhịp (~1.56s) để chắc chắn không còn ảnh lazy nào bung thêm
-            state.autoPilotBottomTicks++;
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-              window.webkit.messageHandlers.comicTrans.postMessage({
-                type: "autoPilotProgress",
-                phase: "verifying_done",
-                percent: 100,
-                scrollY: state.maxAutoPilotScrollY,
-                doneCount: full.doneCount,
-                totalCount: full.totalComicCount,
-                pendingCount: 0
-              });
-            }
-
-            if (state.autoPilotBottomTicks >= 3) {
-              stopAutoPilotScroll();
-              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-                window.webkit.messageHandlers.comicTrans.postMessage({
-                  type: "autoPilotFinished",
-                  pageUrl: location.href,
-                  doneCount: full.doneCount,
-                  totalCount: full.totalComicCount
-                });
-              }
-            }
-          }
-        }, 520);
+        state.autoPilotTimer = setInterval(stepAutoPilotTick, 520);
       }
 
       function stopAutoPilotScroll() {
+        state.autoPilotActive = false;
         if (state.autoPilotTimer) {
           clearInterval(state.autoPilotTimer);
           state.autoPilotTimer = null;
@@ -1487,6 +1500,11 @@ enum ComicScannerScript {
         },
         startAutoPilot: function(resumeFromScrollY) {
           startAutoPilotScroll(resumeFromScrollY);
+        },
+        tickAutoPilot: function() {
+          if (state.autoPilotActive) {
+            stepAutoPilotTick();
+          }
         },
         pauseAutoPilot: function() {
           stopAutoPilotScroll();

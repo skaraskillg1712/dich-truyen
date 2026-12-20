@@ -2,11 +2,13 @@ import SwiftUI
 
 struct BrowserScreen: View {
     @ObservedObject var tabManager: BrowserTabManager
+    var onJumpToOfflineLibrary: (() -> Void)? = nil
 
     var body: some View {
         ActiveTabBrowserContentView(
             tabManager: tabManager,
-            viewModel: tabManager.activeViewModel
+            viewModel: tabManager.activeViewModel,
+            onJumpToOfflineLibrary: onJumpToOfflineLibrary
         )
     }
 }
@@ -14,6 +16,7 @@ struct BrowserScreen: View {
 private struct ActiveTabBrowserContentView: View {
     @ObservedObject var tabManager: BrowserTabManager
     @ObservedObject var viewModel: BrowserViewModel
+    var onJumpToOfflineLibrary: (() -> Void)? = nil
 
     @EnvironmentObject private var settings: AppSettingsStore
     @EnvironmentObject private var translationCoordinator: TranslationCoordinator
@@ -42,7 +45,8 @@ private struct ActiveTabBrowserContentView: View {
 
             MultiTabWebViewContainer(
                 activeWebView: viewModel.ensureWebViewCreated(),
-                activeTabID: tabManager.activeTabID
+                activeTabID: tabManager.activeTabID,
+                isBrowserVisible: tabManager.isBrowserTabOnScreen
             )
             .edgesIgnoringSafeArea(.horizontal)
 
@@ -177,46 +181,71 @@ private struct ActiveTabBrowserContentView: View {
     @ViewBuilder
     private var liveNotificationBars: some View {
         if viewModel.isAutoPilotRunning, let autoText = viewModel.autoPilotStatusText {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(0.75)
-                Text(autoText)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-
-                Button {
-                    viewModel.pauseAutoPilot()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text("Tạm dừng")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.orange)
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
+            VStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(0.75)
+                    Text(autoText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                 }
 
-                Button {
-                    viewModel.cancelAutoPilot()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text("Hủy")
-                            .font(.caption2.weight(.bold))
+                HStack(spacing: 6) {
+                    if let jumpOffline = onJumpToOfflineLibrary {
+                        Button {
+                            jumpOffline()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "book.closed.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("Để chạy ngầm & Qua đọc Offline")
+                                    .font(.caption2.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.white)
+                            .foregroundColor(.indigo)
+                            .clipShape(Capsule())
+                        }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.red.opacity(0.9))
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
+
+                    Spacer(minLength: 2)
+
+                    Button {
+                        viewModel.pauseAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "pause.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Tạm dừng")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.orange)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
+
+                    Button {
+                        viewModel.cancelAutoPilot()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Hủy")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.9))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
                 }
             }
             .padding(.horizontal, 10)

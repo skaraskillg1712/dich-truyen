@@ -1,6 +1,27 @@
 import Foundation
 import SwiftUI
 import UIKit
+import WebKit
+import UserNotifications
+import AudioToolbox
+
+struct CompletedCrawlNotice: Identifiable, Equatable {
+    let id = UUID()
+    let tabID: UUID
+    let chapterID: UUID?
+    let chapterTitle: String
+    let pageCount: Int
+}
+
+private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+}
 
 struct PersistedBrowserTab: Codable, Identifiable, Equatable {
     let id: UUID
@@ -40,12 +61,19 @@ private struct PersistedTabSessionFile: Codable {
 final class BrowserTabManager: ObservableObject {
     @Published private(set) var tabs: [PersistedBrowserTab] = []
     @Published var activeTabID: UUID
+    @Published var isBrowserTabOnScreen: Bool = true
+    @Published var backgroundCrawlRunningTabID: UUID? = nil
+    @Published var backgroundCrawlStatusText: String? = nil
+    @Published var completedCrawlNotice: CompletedCrawlNotice? = nil
 
     private let sessionFileURL: URL
     private var liveViewModels: [UUID: BrowserViewModel] = [:]
     private var lruTabOrder: [UUID] = []
     private let maxLiveWebViews = 3
     private var pendingDiskWriteTask: Task<Void, Never>? = nil
+    private var iosBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var hasRequestedNotificationAuth = false
+    private let notificationDelegate = ForegroundNotificationDelegate()
 
     private weak var coordinator: TranslationCoordinator?
     private weak var settings: AppSettingsStore?
@@ -78,6 +106,7 @@ final class BrowserTabManager: ObservableObject {
             writeSessionImmediately()
         }
 
+        UNUserNotificationCenter.current().delegate = notificationDelegate
         setupSystemLifecycleObservers()
     }
 
@@ -125,14 +154,34 @@ final class BrowserTabManager: ObservableObject {
         syncTabForegroundStates()
     }
 
+    func setBrowserTabOnScreen(_ onScreen: Bool) {
+        guard isBrowserTabOnScreen != onScreen else { return }
+        isBrowserTabOnScreen = onScreen
+        syncTabForegroundStates()
+        refreshGlobalAutoPilotState()
+    }
+
     func syncTabForegroundStates() {
         let activeVM = viewModel(for: activeTabID)
         if let coord = coordinator, let set = settings, let lib = library {
             activeVM.attach(coordinator: coord, settings: set, library: lib)
         }
         for (id, vm) in liveViewModels {
-            vm.setTabForegroundActive(id == activeTabID)
+            vm.setTabForegroundActive(isBrowserTabOnScreen && id == activeTabID)
         }
+    }
+
+    /// Danh sách các WKWebView đang chạy Cày & Lưu ngầm (khi người dùng đang ở tab Kho Offline hoặc đang xem Tab web khác)
+    var backgroundAutoPilotWebViews: [WKWebView] {
+        var result: [WKWebView] = []
+        for (id, vm) in liveViewModels where vm.isAutoPilotRunning {
+            if !isBrowserTabOnScreen || id != activeTabID {
+                if let wv = vm.webView {
+                    result.append(wv)
+                }
+            }
+        }
+        return result
     }
 
     var activeViewModel: BrowserViewModel {
@@ -165,6 +214,14 @@ final class BrowserTabManager: ObservableObject {
 
         vm.onRequestOpenNewTab = { [weak self] newURL, switchToNew in
             self?.openNewTab(urlString: newURL, switchToNew: switchToNew)
+        }
+
+        vm.onAutoPilotStateChanged = { [weak self] in
+            self?.refreshGlobalAutoPilotState()
+        }
+
+        vm.onAutoPilotCompleted = { [weak self] id, chapID, title, count in
+            self?.handleAutoPilotCompleted(tabID: id, chapterID: chapID, title: title, pageCount: count)
         }
 
         liveViewModels[resolvedID] = vm
@@ -260,6 +317,82 @@ final class BrowserTabManager: ObservableObject {
         for vm in liveViewModels.values {
             vm.syncJSConfig()
         }
+    }
+
+    // MARK: - Điều phối Cày & Dịch Lưu Ngầm + Thông báo Rung / Âm báo / Push khi xong Tập
+
+    func refreshGlobalAutoPilotState() {
+        let runningVMs = liveViewModels.values.filter { $0.isAutoPilotRunning }
+        UIApplication.shared.isIdleTimerDisabled = !runningVMs.isEmpty
+
+        if let bgCandidate = runningVMs.first(where: { !isBrowserTabOnScreen || $0.id != activeTabID }) ?? runningVMs.first {
+            requestNotificationPermissionIfNeeded()
+            beginIOSBackgroundTaskIfNeeded()
+            backgroundCrawlRunningTabID = bgCandidate.id
+            backgroundCrawlStatusText = bgCandidate.autoPilotStatusText ?? "Đang cày & dịch lưu ngầm..."
+        } else {
+            backgroundCrawlRunningTabID = nil
+            backgroundCrawlStatusText = nil
+            endIOSBackgroundTaskIfNeeded()
+        }
+    }
+
+    private func handleAutoPilotCompleted(tabID: UUID, chapterID: UUID?, title: String, pageCount: Int) {
+        refreshGlobalAutoPilotState()
+
+        // Rung phản hồi thành công + Tiếng chuông báo nhẹ để người dùng biết ngay dù đang chăm chú đọc Tập 1!
+        let feedback = UINotificationFeedbackGenerator()
+        feedback.notificationOccurred(.success)
+        AudioServicesPlaySystemSound(1007)
+
+        let isRunningInBackgroundFromUserView = !isBrowserTabOnScreen || (tabID != activeTabID)
+        if isRunningInBackgroundFromUserView {
+            completedCrawlNotice = CompletedCrawlNotice(
+                tabID: tabID,
+                chapterID: chapterID,
+                chapterTitle: title,
+                pageCount: pageCount
+            )
+        }
+
+        if UIApplication.shared.applicationState != .active {
+            sendLocalCompletionNotification(title: title, pageCount: pageCount)
+        }
+    }
+
+    private func requestNotificationPermissionIfNeeded() {
+        guard !hasRequestedNotificationAuth else { return }
+        hasRequestedNotificationAuth = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func sendLocalCompletionNotification(title: String, pageCount: Int) {
+        let content = UNMutableNotificationContent()
+        content.title = "🎉 Đã dịch & lưu ngầm xong!"
+        content.body = "\"\(title)\" (\(pageCount) trang Tiếng Việt) đã vào Kho Offline. Bạn có thể qua chạy tập tiếp theo!"
+        content.sound = .default
+
+        let req = UNNotificationRequest(
+            identifier: "ct_crawl_done_\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private func beginIOSBackgroundTaskIfNeeded() {
+        guard iosBackgroundTaskID == .invalid else { return }
+        iosBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "ComicTransAutoPilot") { [weak self] in
+            Task { @MainActor in
+                self?.endIOSBackgroundTaskIfNeeded()
+            }
+        }
+    }
+
+    private func endIOSBackgroundTaskIfNeeded() {
+        guard iosBackgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(iosBackgroundTaskID)
+        iosBackgroundTaskID = .invalid
     }
 
     // MARK: - Quản lý bộ nhớ LRU & Ghi ổ cứng chống mất trang
