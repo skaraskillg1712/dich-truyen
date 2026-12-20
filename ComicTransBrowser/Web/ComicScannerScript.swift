@@ -175,7 +175,8 @@ enum ComicScannerScript {
         webTextTrackedNodes: new Set(),
         webScanTimer: null,
         origDocTitle: "",
-        lastAppliedDocTitleVi: ""
+        lastAppliedDocTitleVi: "",
+        corsBlockedHosts: new Set()
       };
 
       const AD_SNIPPETS = [
@@ -951,19 +952,32 @@ enum ComicScannerScript {
           } catch (e) {}
         }
 
-        // 3. Thử lấy từ bộ đệm HTTP của chính WebKit (nếu server mở CORS kèm cookie phiên)
-        try {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 1400);
-          const resp = await fetch(src, { credentials: "include", cache: "force-cache", signal: ctrl.signal });
-          clearTimeout(timer);
-          if (resp.ok) {
-            const blob = await resp.blob();
-            if (blob && blob.size > 1200 && (blob.type || "").startsWith("image/")) {
-              return await blobToDataURL(blob);
+        // 3. Thử lấy từ bộ đệm HTTP của chính WebKit (nếu server mở CORS kèm cookie phiên).
+        //    Ghi nhớ ngay các máy chủ chặn CORS để từ tấm ảnh thứ 2 trở đi bỏ qua bước này trong 0ms!
+        let imgHost = "";
+        const pageHost = (location.hostname || "").toLowerCase();
+        try { imgHost = new URL(src, location.href).hostname.toLowerCase(); } catch (e) {}
+        if (!imgHost || imgHost === pageHost || !state.corsBlockedHosts.has(imgHost)) {
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 700);
+            const resp = await fetch(src, { credentials: "include", cache: "force-cache", signal: ctrl.signal });
+            clearTimeout(timer);
+            if (resp.ok) {
+              const blob = await resp.blob();
+              if (blob && blob.size > 1200 && (blob.type || "").startsWith("image/")) {
+                return await blobToDataURL(blob);
+              }
+            }
+            if (imgHost && imgHost !== pageHost) {
+              state.corsBlockedHosts.add(imgHost);
+            }
+          } catch (e) {
+            if (imgHost && imgHost !== pageHost) {
+              state.corsBlockedHosts.add(imgHost);
             }
           }
-        } catch (e) {}
+        }
 
         return null;
       }
@@ -984,7 +998,9 @@ enum ComicScannerScript {
             status: "idle",
             layerEl: null,
             bubbles: [],
-            partialCoveredMaxY: 1.0,
+            usesBandCoverage: false,
+            coveredBands: null,
+            lastSnapScrollY: null,
             forceSnapshotNext: false,
             appendSnapshotNext: false
           };
@@ -994,7 +1010,9 @@ enum ComicScannerScript {
           rec.key = key;
           rec.status = "idle";
           rec.bubbles = [];
-          rec.partialCoveredMaxY = 1.0;
+          rec.usesBandCoverage = false;
+          rec.coveredBands = null;
+          rec.lastSnapScrollY = null;
           rec.forceSnapshotNext = false;
           rec.appendSnapshotNext = false;
           if (rec.layerEl) rec.layerEl.innerHTML = "";
@@ -1272,6 +1290,7 @@ enum ComicScannerScript {
 
         if (!atBottom) {
           state.autoPilotBottomTicks = 0;
+          enqueueUncoveredVisibleSnapshotBands(true);
           const seenAudit = auditComicImages(true, true);
           const allAudit = auditComicImages(false, false);
           const blockingHere = seenAudit.loadingCount + seenAudit.untranslatedCount;
@@ -1303,7 +1322,7 @@ enum ComicScannerScript {
             });
           }
 
-          const stepPx = Math.max(240, Math.round(viewH * 0.65));
+          const stepPx = Math.max(210, Math.round(viewH * 0.54));
           const targetY = Math.min(maxScroll, curY + stepPx);
           window.scrollTo(0, targetY);
           try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
@@ -1316,12 +1335,13 @@ enum ComicScannerScript {
           if ((viewH + window.scrollY) < (refreshedDocH - 95)) {
             state.autoPilotBottomTicks = 0;
             const newMax = Math.max(1, refreshedDocH - viewH);
-            const nextY = Math.min(newMax, Math.round(window.scrollY + Math.max(240, viewH * 0.6)));
+            const nextY = Math.min(newMax, Math.round(window.scrollY + Math.max(210, viewH * 0.54)));
             window.scrollTo(0, nextY);
             try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
             return;
           }
 
+          enqueueUncoveredVisibleSnapshotBands(true);
           const full = auditComicImages(false, true);
           const remaining = full.loadingCount + full.untranslatedCount + state.queue.length + state.inflightCount;
 
@@ -1399,6 +1419,105 @@ enum ComicScannerScript {
         state.autoPilotBottomTicks = 0;
       }
 
+      function bubblesSubstantiallyOverlap(a, b) {
+        if (!a || !b) return false;
+        const ax2 = a.normX + a.normW;
+        const ay2 = a.normY + a.normH;
+        const bx2 = b.normX + b.normW;
+        const by2 = b.normY + b.normH;
+        const ix = Math.min(ax2, bx2) - Math.max(a.normX, b.normX);
+        const iy = Math.min(ay2, by2) - Math.max(a.normY, b.normY);
+        if (ix <= 0 || iy <= 0) return false;
+        const inter = ix * iy;
+        const areaA = Math.max(0.000001, a.normW * a.normH);
+        const areaB = Math.max(0.000001, b.normW * b.normH);
+        const minArea = Math.min(areaA, areaB);
+        return (inter / minArea) >= 0.34;
+      }
+
+      function mergeIncomingBubbles(existingList, incomingList) {
+        const merged = Array.isArray(existingList) ? existingList.slice() : [];
+        for (const nb of incomingList) {
+          if (!nb || !nb.translatedText) continue;
+          const overlapIndices = [];
+          for (let i = 0; i < merged.length; i++) {
+            if (bubblesSubstantiallyOverlap(merged[i], nb)) {
+              overlapIndices.push(i);
+            }
+          }
+          if (overlapIndices.length === 0) {
+            merged.push(nb);
+          } else {
+            // Nếu ô mới chụp trọn vẹn hơn ô cũ từng nằm sát mép cắt màn hình (nhiều ký tự gốc hơn), tự nâng cấp lên ô đầy đủ!
+            const combinedOldOrigLen = overlapIndices.reduce((acc, idx) => acc + ((merged[idx].originalText || "").length), 0);
+            const newOrigLen = (nb.originalText || "").length;
+            if (newOrigLen > combinedOldOrigLen + 2) {
+              for (let k = overlapIndices.length - 1; k >= 0; k--) {
+                merged.splice(overlapIndices[k], 1);
+              }
+              merged.push(nb);
+            }
+          }
+        }
+        return merged;
+      }
+
+      // Theo dõi 20 dải ngang hai chiều (cuộn xuống lẫn cuộn ngược lên) trên ảnh chống Hotlink / Canvas để KHÔNG SÓT BẤT KỲ Ô THOẠI NÀO!
+      function enqueueUncoveredVisibleSnapshotBands(ignoreScrollDelta) {
+        const viewH = Math.max(window.innerHeight || 0, screen.height || 780);
+        const curScrollY = Math.round(window.scrollY || 0);
+        let enqueuedCount = 0;
+
+        state.tracked.forEach((rec, el) => {
+          if (!rec || rec.status !== "done") return;
+          if (!rec.usesBandCoverage || !Array.isArray(rec.coveredBands)) return;
+          if (rec.coveredBands.every(Boolean)) return;
+          if (!document.contains(el)) return;
+
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.height < 40) return;
+          if (r.bottom <= 40 || r.top >= viewH - 40) return;
+
+          const hasAnyCovered = rec.coveredBands.some(Boolean);
+          if (!ignoreScrollDelta && hasAnyCovered && typeof rec.lastSnapScrollY === "number" && Math.abs(curScrollY - rec.lastSnapScrollY) < 26) {
+            return;
+          }
+
+          let vStart = 0.0;
+          if (r.top < -1) {
+            const topInset = Math.min(r.height * 0.08, 36);
+            vStart = Math.max(0.0, (topInset - r.top) / r.height);
+          }
+
+          let vEnd = 1.0;
+          if (r.bottom > viewH + 1) {
+            const botInset = Math.min(r.height * 0.08, 36);
+            vEnd = Math.min(1.0, (viewH - botInset - r.top) / r.height);
+          }
+
+          if (vEnd <= vStart + 0.02) return;
+
+          let foundUncovered = false;
+          for (let b = 0; b < rec.coveredBands.length; b++) {
+            const bandCenter = (b + 0.5) / rec.coveredBands.length;
+            if (bandCenter >= vStart && bandCenter <= vEnd && !rec.coveredBands[b]) {
+              foundUncovered = true;
+              break;
+            }
+          }
+
+          if (foundUncovered) {
+            rec.lastSnapScrollY = curScrollY;
+            rec.forceSnapshotNext = true;
+            rec.appendSnapshotNext = true;
+            enqueueImage(el, true);
+            enqueuedCount++;
+          }
+        });
+
+        return enqueuedCount;
+      }
+
       function renderTranslatedBubbles(payload) {
         state.inflightCount = Math.max(0, state.inflightCount - 1);
         const entry = state.byImageId.get(payload.requestId);
@@ -1410,17 +1529,31 @@ enum ComicScannerScript {
         const { img, rec } = entry;
         rec.status = payload.errorMessage ? "error" : "done";
         const incoming = payload.bubbles || [];
-        if (payload.appendBubbles && Array.isArray(rec.bubbles) && rec.bubbles.length > 0) {
-          const minNewY = rec.partialCoveredMaxY ? (rec.partialCoveredMaxY - 0.04) : 0;
-          const filteredNew = incoming.filter((nb) => nb.normY >= minNewY);
-          rec.bubbles = rec.bubbles.concat(filteredNew);
-        } else {
-          rec.bubbles = incoming;
-        }
-        if (typeof payload.partialCoveredMaxY === "number") {
-          rec.partialCoveredMaxY = Math.max(rec.partialCoveredMaxY === 1.0 && !payload.appendBubbles ? 0 : rec.partialCoveredMaxY, payload.partialCoveredMaxY);
-        } else if (!payload.errorMessage) {
-          rec.partialCoveredMaxY = 1.0;
+
+        if (!payload.errorMessage) {
+          if (typeof payload.coveredStartY === "number" && typeof payload.coveredEndY === "number") {
+            rec.usesBandCoverage = true;
+            if (!Array.isArray(rec.coveredBands) || rec.coveredBands.length !== 20) {
+              rec.coveredBands = new Array(20).fill(false);
+            }
+            if (payload.coveredEndY > payload.coveredStartY + 0.005) {
+              for (let b = 0; b < 20; b++) {
+                const bandCenter = (b + 0.5) / 20;
+                if (bandCenter >= payload.coveredStartY && bandCenter <= payload.coveredEndY) {
+                  rec.coveredBands[b] = true;
+                }
+              }
+            }
+          } else {
+            rec.usesBandCoverage = false;
+            rec.coveredBands = null;
+          }
+
+          if ((payload.appendBubbles || rec.usesBandCoverage) && Array.isArray(rec.bubbles) && rec.bubbles.length > 0) {
+            rec.bubbles = mergeIncomingBubbles(rec.bubbles, incoming);
+          } else {
+            rec.bubbles = incoming;
+          }
         }
         ensureLayerForRecord(img, rec);
         rec.layerEl.innerHTML = "";
@@ -1499,6 +1632,11 @@ enum ComicScannerScript {
         layoutAndFitBubblesInLayer(rec.layerEl);
         reportStats();
         pumpQueue();
+        if (rec.usesBandCoverage && state.autoTranslate) {
+          setTimeout(() => {
+            if (state.autoTranslate) enqueueUncoveredVisibleSnapshotBands(false);
+          }, 90);
+        }
       }
 
       const io = new IntersectionObserver((entries) => {
@@ -1902,22 +2040,9 @@ enum ComicScannerScript {
         scheduleSyncAllPositions();
         scheduleReportPageState();
         if (state.webTranslate) scheduleWebTextScan(300);
-        // Nếu có ảnh dài dùng chế độ chụp trực tiếp khung màn hình (chống Hotlink/Canvas) vừa cuộn lộ phần dưới -> chụp dịch nối tiếp luôn!
+        // Nếu có ảnh dài dùng chế độ chụp trực tiếp khung màn hình (chống Hotlink/Canvas) vừa cuộn lộ phần mới (cả cuộn xuống lẫn cuộn ngược lên) -> chụp dịch nối tiếp tức thì!
         if (state.autoTranslate) {
-          const viewH = window.innerHeight || 780;
-          state.tracked.forEach((rec, el) => {
-            if (rec.status === "done" && typeof rec.partialCoveredMaxY === "number" && rec.partialCoveredMaxY < 0.94) {
-              const r = el.getBoundingClientRect();
-              if (r.height > 80 && r.bottom > 40 && r.top < viewH - 40) {
-                const visEndRatio = Math.min(1.0, (Math.min(viewH, r.bottom) - r.top) / r.height);
-                if (visEndRatio > rec.partialCoveredMaxY + 0.14) {
-                  rec.forceSnapshotNext = true;
-                  rec.appendSnapshotNext = true;
-                  enqueueImage(el, true);
-                }
-              }
-            }
-          });
+          enqueueUncoveredVisibleSnapshotBands(false);
         }
         let doneCount = 0;
         state.tracked.forEach((rec) => { if (rec.status === "done") doneCount++; });
@@ -2020,9 +2145,23 @@ enum ComicScannerScript {
             entry.rec.layerEl.style.visibility = hidden ? "hidden" : "visible";
           }
         },
+        getLiveElementRect: function(reqId) {
+          const entry = state.byImageId.get(reqId);
+          if (!entry || !entry.img || !document.contains(entry.img)) return null;
+          const r = entry.img.getBoundingClientRect();
+          return {
+            rx: r.left,
+            ry: r.top,
+            rw: r.width,
+            rh: r.height,
+            vw: window.innerWidth || screen.width || 390,
+            vh: window.innerHeight || screen.height || 780
+          };
+        },
         translateVisibleNow: function(userForced) {
           wakeLazyImagesNearViewport();
           scanDOMForImages();
+          enqueueUncoveredVisibleSnapshotBands(!!userForced);
           const viewH = Math.max(window.innerHeight || 0, screen.height || 800);
           const candidates = queryComicElements();
           for (const el of candidates) {
@@ -2077,9 +2216,15 @@ enum ComicScannerScript {
           state.tracked.forEach((rec) => {
             rec.status = "idle";
             rec.bubbles = [];
+            rec.usesBandCoverage = false;
+            rec.coveredBands = null;
+            rec.lastSnapScrollY = null;
+            rec.forceSnapshotNext = false;
+            rec.appendSnapshotNext = false;
+            rec.autoHealTries = 0;
             if (rec.layerEl) rec.layerEl.innerHTML = "";
           });
-          this.translateVisibleNow();
+          this.translateVisibleNow(true);
         },
         restoreScrollY: function(targetY) {
           const y = Number(targetY) || 0;

@@ -44,16 +44,16 @@ enum ImageSlicerAndOCR {
         }
     }
 
-    /// Tính danh sách các lát cắt dọc với phần chồng mép rộng (~28% chiều ngang) để KHÔNG BAO GIỜ cắt đôi bong bóng thoại
+    /// Tính danh sách các lát cắt dọc gần vuông (~1:1.12) với phần chồng mép rộng 30% để Apple Vision đọc rõ cả chữ nhỏ & không cắt đôi ô thoại
     static func computeSlices(imageWidth: Int, imageHeight: Int) -> [SliceRange] {
         guard imageWidth > 0, imageHeight > 0 else { return [] }
-        if Double(imageHeight) <= Double(imageWidth) * 1.85 {
+        if Double(imageHeight) <= Double(imageWidth) * 1.24 {
             return [SliceRange(yOffset: 0, height: imageHeight)]
         }
 
-        let targetSliceH = min(max(Int(Double(imageWidth) * 1.55), 980), 1850)
-        let overlap = min(max(Int(Double(imageWidth) * 0.28), 210), 360)
-        let step = max(targetSliceH - overlap, 420)
+        let targetSliceH = min(max(Int(Double(imageWidth) * 1.12), 760), 1240)
+        let overlap = min(max(Int(Double(imageWidth) * 0.30), 220), 380)
+        let step = max(targetSliceH - overlap, 380)
 
         var slices: [SliceRange] = []
         var y = 0
@@ -139,7 +139,7 @@ enum ImageSlicerAndOCR {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.004
+        request.minimumTextHeight = 0.003
 
         if let langs = sourceLanguage.visionRecognitionLanguages {
             request.automaticallyDetectsLanguage = false
@@ -160,7 +160,7 @@ enum ImageSlicerAndOCR {
 
         for obs in observations {
             guard let candidate = obs.topCandidates(1).first else { continue }
-            guard candidate.confidence >= 0.12 else { continue }
+            guard candidate.confidence >= 0.08 else { continue }
 
             let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard containsMeaningfulScript(trimmed) else { continue }

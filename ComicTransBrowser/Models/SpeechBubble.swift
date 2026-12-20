@@ -34,6 +34,7 @@ struct WebImageTranslationPayload: Codable, Equatable, Sendable {
     let bubbles: [TranslatedBubble]
     let engineUsed: String
     let errorMessage: String?
-    var partialCoveredMaxY: Double? = nil
+    var coveredStartY: Double? = nil
+    var coveredEndY: Double? = nil
     var appendBubbles: Bool = false
 }

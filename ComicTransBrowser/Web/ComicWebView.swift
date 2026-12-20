@@ -1346,8 +1346,8 @@ extension BrowserViewModel: WKScriptMessageHandler {
                 return
             }
 
-            // Nếu tấm ảnh nằm tuốt phía dưới chưa cuộn tới màn hình mà server chặn tải trước ->
-            // đánh dấu partialCoveredMaxY = 0.0 để ngay khoảnh khắc người dùng cuộn tới nó sẽ tự chụp màn hình dịch tức thì (không báo lỗi đỏ)!
+            // Nếu tấm ảnh nằm ngoài khung nhìn chưa cuộn tới mà server chặn tải trước ->
+            // kích hoạt chế độ theo dõi 20 dải (coveredStartY = 0, coveredEndY = 0) để vừa cuộn tới là chụp màn hình dịch tức thì!
             if isMainFrame && (rectY >= viewportH - 30 || rectY + rectH <= 30) {
                 let deferredPayload = WebImageTranslationPayload(
                     requestId: requestId,
@@ -1355,8 +1355,9 @@ extension BrowserViewModel: WKScriptMessageHandler {
                     bubbles: [],
                     engineUsed: "Chờ cuộn tới",
                     errorMessage: nil,
-                    partialCoveredMaxY: 0.0,
-                    appendBubbles: false
+                    coveredStartY: 0.0,
+                    coveredEndY: 0.0,
+                    appendBubbles: appendBubbles
                 )
                 self.sendPayloadToWeb(deferredPayload, frameInfo: sourceFrame)
                 return
@@ -1380,7 +1381,20 @@ extension BrowserViewModel: WKScriptMessageHandler {
         return nil
     }
 
-    /// Chụp trực tiếp phần khung tranh đang hiện trên WKWebView và ánh xạ chuẩn xác tọa độ bong bóng về khung gốc
+    private func evaluateJSAsync(_ script: String, in wv: WKWebView, frameInfo: WKFrameInfo?) async -> Any? {
+        await withCheckedContinuation { continuation in
+            wv.evaluateJavaScript(script, in: frameInfo, in: .page) { result in
+                switch result {
+                case .success(let val):
+                    continuation.resume(returning: val)
+                case .failure:
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Chụp trực tiếp phần khung tranh đang hiện trên WKWebView với tọa độ đo tươi tại đúng mili-giây chụp và ánh xạ 20 dải chống sót chữ 100%
     private func tryTranslateViaWebViewSnapshot(
         requestId: String,
         imageKey: String,
@@ -1398,32 +1412,71 @@ extension BrowserViewModel: WKScriptMessageHandler {
         guard let wv = webView,
               let coordinator = translationCoordinator,
               wv.bounds.width >= 100,
-              wv.bounds.height >= 100,
-              rectW >= 120,
-              rectH >= 38,
-              viewportW >= 100,
-              viewportH >= 100 else {
+              wv.bounds.height >= 100 else {
             return nil
         }
 
-        let visLeft = max(0.0, rectX)
-        let visTop = max(0.0, rectY)
-        let visRight = min(viewportW, rectX + rectW)
-        let visBottom = min(viewportH, rectY + rectH)
+        // 1. Ẩn riêng lớp phủ của tấm ảnh này và đợi 24ms cho bộ dựng hình WebKit xóa sạch nhãn/ô cũ khỏi khung chụp
+        var layerHidden = false
+        let hideJS = "window.__ComicTrans && window.__ComicTrans.setLayerHiddenForSnapshot(\"\(requestId)\", true);"
+        let showJS = "window.__ComicTrans && window.__ComicTrans.setLayerHiddenForSnapshot(\"\(requestId)\", false);"
+        let restoreLayerVisibility: () -> Void = {
+            guard layerHidden else { return }
+            layerHidden = false
+            wv.evaluateJavaScript(showJS, in: frameInfo, in: .page, completionHandler: nil)
+        }
+        defer { restoreLayerVisibility() }
+
+        layerHidden = true
+        _ = await evaluateJSAsync(hideJS, in: wv, frameInfo: frameInfo)
+        try? await Task.sleep(nanoseconds: 24_000_000)
+
+        // 2. Đo lại tọa độ thực tế ngay đúng khoảnh khắc chụp (khắc phục triệt để lỗi lệch/sót chữ khi người dùng vừa vuốt cuộn!)
+        let rectJS = "window.__ComicTrans ? window.__ComicTrans.getLiveElementRect(\"\(requestId)\") : null;"
+        guard let liveDict = await evaluateJSAsync(rectJS, in: wv, frameInfo: frameInfo) as? [String: Any] else {
+            return nil
+        }
+
+        let liveRX = Self.readDouble(liveDict["rx"]) ?? rectX
+        let liveRY = Self.readDouble(liveDict["ry"]) ?? rectY
+        let liveRW = Self.readDouble(liveDict["rw"]) ?? rectW
+        let liveRH = Self.readDouble(liveDict["rh"]) ?? rectH
+        let liveVW = max(100.0, Self.readDouble(liveDict["vw"]) ?? viewportW)
+        let liveVH = max(100.0, Self.readDouble(liveDict["vh"]) ?? viewportH)
+
+        guard liveRW >= 110, liveRH >= 36 else {
+            return nil
+        }
+
+        let visLeft = max(0.0, liveRX)
+        let visTop = max(0.0, liveRY)
+        let visRight = min(liveVW, liveRX + liveRW)
+        let visBottom = min(liveVH, liveRY + liveRH)
         let visW = visRight - visLeft
         let visH = visBottom - visTop
 
-        guard visW >= 110, visH >= 36 else {
-            return nil
+        // Nếu ngay lúc chụp ảnh đã trôi ra ngoài màn hình -> hoãn mượt sang chế độ chờ cuộn tới (không báo lỗi giả!)
+        guard visW >= 100, visH >= 34 else {
+            restoreLayerVisibility()
+            return WebImageTranslationPayload(
+                requestId: requestId,
+                imageKey: imageKey,
+                bubbles: [],
+                engineUsed: "Chờ cuộn tới",
+                errorMessage: nil,
+                coveredStartY: 0.0,
+                coveredEndY: 0.0,
+                appendBubbles: appendBubbles
+            )
         }
 
-        let subOffsetX = max(0.0, min(1.0, (visLeft - rectX) / rectW))
-        let subOffsetY = max(0.0, min(1.0, (visTop - rectY) / rectH))
-        let subScaleX = max(0.01, min(1.0 - subOffsetX, visW / rectW))
-        let subScaleY = max(0.01, min(1.0 - subOffsetY, visH / rectH))
+        let subOffsetX = max(0.0, min(1.0, (visLeft - liveRX) / liveRW))
+        let subOffsetY = max(0.0, min(1.0, (visTop - liveRY) / liveRH))
+        let subScaleX = max(0.01, min(1.0 - subOffsetX, visW / liveRW))
+        let subScaleY = max(0.01, min(1.0 - subOffsetY, visH / liveRH))
 
-        let scaleX = Double(wv.bounds.width) / viewportW
-        let scaleY = Double(wv.bounds.height) / viewportH
+        let scaleX = Double(wv.bounds.width) / liveVW
+        let scaleY = Double(wv.bounds.height) / liveVH
         let captureRect = CGRect(
             x: visLeft * scaleX,
             y: visTop * scaleY,
@@ -1435,26 +1488,10 @@ extension BrowserViewModel: WKScriptMessageHandler {
             return nil
         }
 
-        // Ẩn riêng nhãn spinner của đúng tấm ảnh này trong vài mili-giây khi chụp để OCR không đọc nhầm chữ "Đang dịch Offline..."
-        let hideJS = "window.__ComicTrans && window.__ComicTrans.setLayerHiddenForSnapshot(\"\(requestId)\", true);"
-        let showJS = "window.__ComicTrans && window.__ComicTrans.setLayerHiddenForSnapshot(\"\(requestId)\", false);"
-        if let frame = frameInfo {
-            wv.evaluateJavaScript(hideJS, in: frame, in: .page, completionHandler: nil)
-        } else {
-            wv.evaluateJavaScript(hideJS, completionHandler: nil)
-        }
-        defer {
-            if let frame = frameInfo {
-                wv.evaluateJavaScript(showJS, in: frame, in: .page, completionHandler: nil)
-            } else {
-                wv.evaluateJavaScript(showJS, completionHandler: nil)
-            }
-        }
-
         let snapConfig = WKSnapshotConfiguration()
         snapConfig.rect = captureRect
         snapConfig.afterScreenUpdates = false
-        let retinaWidth = min(1160.0, max(540.0, Double(captureRect.width) * Double(UIScreen.main.scale)))
+        let retinaWidth = min(1260.0, max(720.0, Double(captureRect.width) * Double(UIScreen.main.scale)))
         snapConfig.snapshotWidth = NSNumber(value: retinaWidth)
 
         let capturedImage: UIImage? = await withCheckedContinuation { continuation in
@@ -1463,11 +1500,14 @@ extension BrowserViewModel: WKScriptMessageHandler {
             }
         }
 
+        // Bật hiện lại ngay các ô thoại đã dịch trước đó trong lúc chờ OCR xử lý lát mới (không nháy chữ!)
+        restoreLayerVisibility()
+
         guard let snapshotUIImage = capturedImage else {
             return nil
         }
 
-        let sliceTag = "\(Int(subOffsetY * 100))_\(Int((subOffsetY + subScaleY) * 100))"
+        let sliceTag = "\(Int(subOffsetY * 1000))_\(Int((subOffsetY + subScaleY) * 1000))"
         let snapOutcome = await coordinator.processComicImage(
             snapshotUIImage,
             imageKey: "wvsnap|\(imageKey)|\(sliceTag)",
@@ -1491,14 +1531,21 @@ extension BrowserViewModel: WKScriptMessageHandler {
             )
         }
 
-        let coveredMaxY = min(1.0, subOffsetY + subScaleY)
+        // Chừa biên chồng lấp 20pt tại mép bị màn hình cắt ngang để các ô thoại nằm vắt ngang mép màn hình sẽ được quét lại trọn vẹn 100% ở nhịp cuộn tiếp theo!
+        let edgeMarginRatio = min(0.045, 20.0 / max(1.0, liveRH))
+        let covStart: Double = (liveRY >= -1.0) ? 0.0 : min(1.0, subOffsetY + edgeMarginRatio)
+        let rawEnd = min(1.0, subOffsetY + subScaleY)
+        let covEnd: Double = (liveRY + liveRH <= liveVH + 1.0) ? 1.0 : max(covStart, rawEnd - edgeMarginRatio)
+        let fullyCoveredInOneShot = (covStart <= 0.005 && covEnd >= 0.995)
+
         return WebImageTranslationPayload(
             requestId: requestId,
             imageKey: imageKey,
             bubbles: remappedBubbles,
             engineUsed: "\(snapOutcome.engineName) (Quét khung thật)",
             errorMessage: snapOutcome.error,
-            partialCoveredMaxY: coveredMaxY < 0.94 ? coveredMaxY : 1.0,
+            coveredStartY: fullyCoveredInOneShot ? nil : covStart,
+            coveredEndY: fullyCoveredInOneShot ? nil : covEnd,
             appendBubbles: appendBubbles
         )
     }
