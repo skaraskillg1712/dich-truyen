@@ -27,11 +27,13 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     let isVerticalOrigin: Bool
 }
 
-/// Gói kết quả trả về cho JavaScript vẽ đè lên thẻ <img> trên trang web
+/// Gói kết quả trả về cho JavaScript vẽ đè lên thẻ <img> / <canvas> / khung ảnh trên trang web
 struct WebImageTranslationPayload: Codable, Equatable, Sendable {
     let requestId: String
     let imageKey: String
     let bubbles: [TranslatedBubble]
     let engineUsed: String
     let errorMessage: String?
+    var partialCoveredMaxY: Double? = nil
+    var appendBubbles: Bool = false
 }

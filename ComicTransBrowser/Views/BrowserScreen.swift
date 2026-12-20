@@ -843,8 +843,11 @@ private struct ActiveTabBrowserContentView: View {
         if jobs > 0 {
             return "Dịch (\(jobs))"
         }
-        if viewModel.translatedCount > 0 {
+        if viewModel.translatedBubblesCount > 0 {
             return "Đã dịch \(viewModel.translatedCount)"
+        }
+        if viewModel.translatedCount > 0 {
+            return "Quét khung"
         }
         return "Dịch"
     }

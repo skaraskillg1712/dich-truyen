@@ -30,6 +30,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
 
     @Published var overlaysVisible: Bool = true
     @Published var translatedCount: Int = 0
+    @Published var translatedBubblesCount: Int = 0
     @Published var pendingCount: Int = 0
     @Published var blockedAdsCount: Int = 0
     @Published var zapAdMode: Bool = false
@@ -135,7 +136,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         let scannerScript = WKUserScript(
             source: ComicScannerScript.source,
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
+            forMainFrameOnly: false
         )
         contentController.addUserScript(earlyShieldScript)
         contentController.addUserScript(scannerScript)
@@ -545,7 +546,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
             syncJSConfig()
         }
         webView?.evaluateJavaScript(
-            "window.__ComicTrans && window.__ComicTrans.translateVisibleNow();",
+            "window.__ComicTrans && window.__ComicTrans.translateVisibleNow(true);",
             completionHandler: nil
         )
     }
@@ -948,6 +949,7 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         translatedCount = 0
+        translatedBubblesCount = 0
         pendingCount = 0
         zapAdMode = false
     }
@@ -1133,6 +1135,7 @@ extension BrowserViewModel: WKScriptMessageHandler {
 
         case "stats":
             translatedCount = (body["doneCount"] as? Int) ?? 0
+            translatedBubblesCount = (body["bubbleCount"] as? Int) ?? 0
             pendingCount = (body["pendingCount"] as? Int) ?? 0
             return
 
@@ -1203,9 +1206,22 @@ extension BrowserViewModel: WKScriptMessageHandler {
             return
         }
 
+        let sourceFrame = message.frameInfo
         let imageUrl = body["imageUrl"] as? String
         let pageUrl = body["pageUrl"] as? String
         let dataUrl = body["dataUrl"] as? String
+        let naturalW = (body["naturalWidth"] as? Int) ?? Int((body["naturalWidth"] as? Double) ?? 0)
+        let naturalH = (body["naturalHeight"] as? Int) ?? Int((body["naturalHeight"] as? Double) ?? 0)
+        let forceSnapshot = (body["forceSnapshot"] as? Bool) ?? false
+        let appendBubbles = (body["appendBubbles"] as? Bool) ?? false
+        let isMainFrame = (body["isMainFrame"] as? Bool) ?? sourceFrame.isMainFrame
+
+        let rectX = Self.readDouble(body["rectX"]) ?? 0
+        let rectY = Self.readDouble(body["rectY"]) ?? 0
+        let rectW = Self.readDouble(body["rectW"]) ?? 0
+        let rectH = Self.readDouble(body["rectH"]) ?? 0
+        let viewportW = Self.readDouble(body["viewportW"]) ?? 390
+        let viewportH = Self.readDouble(body["viewportH"]) ?? 780
 
         guard let coordinator = translationCoordinator else { return }
         let sourceLang = settingsStore?.sourceLanguage ?? .auto
@@ -1213,49 +1229,250 @@ extension BrowserViewModel: WKScriptMessageHandler {
 
         Task { @MainActor [weak self] in
             guard let self = self else { return }
-            do {
-                let uiImage = try await ImageFetcher.shared.fetchImage(
-                    dataURLOrNil: dataUrl,
-                    imageURLString: imageUrl,
-                    pageURLString: pageUrl
-                )
-                let outcome = await coordinator.processComicImage(
-                    uiImage,
-                    imageKey: imageKey,
-                    sourceLanguage: sourceLang,
-                    engineMode: engineMode
-                )
-                self.lastEngineLabel = outcome.engineName
 
-                let payload = WebImageTranslationPayload(
-                    requestId: requestId,
-                    imageKey: imageKey,
-                    bubbles: outcome.bubbles,
-                    engineUsed: outcome.engineName,
-                    errorMessage: outcome.error
-                )
-                self.sendPayloadToWeb(payload)
-            } catch {
-                let payload = WebImageTranslationPayload(
+            // Nhánh 1: Nếu không bị ép chụp màn hình, thử trích xuất trực tiếp / tải chuẩn Safari trước
+            if !forceSnapshot {
+                do {
+                    let uiImage = try await ImageFetcher.shared.fetchImage(
+                        dataURLOrNil: dataUrl,
+                        imageURLString: imageUrl,
+                        pageURLString: pageUrl,
+                        expectedNaturalWidth: naturalW,
+                        expectedNaturalHeight: naturalH
+                    )
+                    let outcome = await coordinator.processComicImage(
+                        uiImage,
+                        imageKey: imageKey,
+                        sourceLanguage: sourceLang,
+                        engineMode: engineMode
+                    )
+                    self.lastEngineLabel = outcome.engineName
+
+                    // Nếu phải tải qua URLSession (dataUrl == nil) mà ra 0 chữ trên ảnh đang hiện ngay trước mắt ->
+                    // tự động chụp kiểm chứng trực tiếp từ màn hình WKWebView (phòng trường hợp server trả ảnh rỗng Anti-Hotlink hoặc mảnh ghép)!
+                    if dataUrl == nil && outcome.bubbles.isEmpty && outcome.error == nil && isMainFrame {
+                        if let snapPayload = await self.tryTranslateViaWebViewSnapshot(
+                            requestId: requestId,
+                            imageKey: imageKey,
+                            rectX: rectX,
+                            rectY: rectY,
+                            rectW: rectW,
+                            rectH: rectH,
+                            viewportW: viewportW,
+                            viewportH: viewportH,
+                            appendBubbles: appendBubbles,
+                            sourceLang: sourceLang,
+                            engineMode: engineMode,
+                            frameInfo: sourceFrame
+                        ), !snapPayload.bubbles.isEmpty {
+                            self.sendPayloadToWeb(snapPayload, frameInfo: sourceFrame)
+                            return
+                        }
+                    }
+
+                    let payload = WebImageTranslationPayload(
+                        requestId: requestId,
+                        imageKey: imageKey,
+                        bubbles: outcome.bubbles,
+                        engineUsed: outcome.engineName,
+                        errorMessage: outcome.error
+                    )
+                    self.sendPayloadToWeb(payload, frameInfo: sourceFrame)
+                    return
+                } catch {
+                    // Nếu bị chặn Anti-Hotlink / CORS Canvas / 403 -> tự động chuyển xuống Nhánh 2 chụp trực tiếp khung hình thật từ WKWebView!
+                }
+            }
+
+            // Nhánh 2: Chụp trực tiếp điểm ảnh thật từ khung hiển thị của WKWebView (Bất chấp mọi loại CORS, Anti-Hotlink hay Canvas ghép mảnh!)
+            if isMainFrame,
+               let snapPayload = await self.tryTranslateViaWebViewSnapshot(
+                   requestId: requestId,
+                   imageKey: imageKey,
+                   rectX: rectX,
+                   rectY: rectY,
+                   rectW: rectW,
+                   rectH: rectH,
+                   viewportW: viewportW,
+                   viewportH: viewportH,
+                   appendBubbles: appendBubbles,
+                   sourceLang: sourceLang,
+                   engineMode: engineMode,
+                   frameInfo: sourceFrame
+               ) {
+                self.sendPayloadToWeb(snapPayload, frameInfo: sourceFrame)
+                return
+            }
+
+            // Nếu tấm ảnh nằm tuốt phía dưới chưa cuộn tới màn hình mà server chặn tải trước ->
+            // đánh dấu partialCoveredMaxY = 0.0 để ngay khoảnh khắc người dùng cuộn tới nó sẽ tự chụp màn hình dịch tức thì (không báo lỗi đỏ)!
+            if isMainFrame && (rectY >= viewportH - 30 || rectY + rectH <= 30) {
+                let deferredPayload = WebImageTranslationPayload(
                     requestId: requestId,
                     imageKey: imageKey,
                     bubbles: [],
-                    engineUsed: "Lỗi tải ảnh",
-                    errorMessage: error.localizedDescription
+                    engineUsed: "Chờ cuộn tới",
+                    errorMessage: nil,
+                    partialCoveredMaxY: 0.0,
+                    appendBubbles: false
                 )
-                self.sendPayloadToWeb(payload)
+                self.sendPayloadToWeb(deferredPayload, frameInfo: sourceFrame)
+                return
             }
+
+            let errPayload = WebImageTranslationPayload(
+                requestId: requestId,
+                imageKey: imageKey,
+                bubbles: [],
+                engineUsed: "Lỗi tải ảnh",
+                errorMessage: "Không đọc được khung ảnh trên trang."
+            )
+            self.sendPayloadToWeb(errPayload, frameInfo: sourceFrame)
         }
     }
 
-    private func sendPayloadToWeb(_ payload: WebImageTranslationPayload) {
+    private static func readDouble(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
+    /// Chụp trực tiếp phần khung tranh đang hiện trên WKWebView và ánh xạ chuẩn xác tọa độ bong bóng về khung gốc
+    private func tryTranslateViaWebViewSnapshot(
+        requestId: String,
+        imageKey: String,
+        rectX: Double,
+        rectY: Double,
+        rectW: Double,
+        rectH: Double,
+        viewportW: Double,
+        viewportH: Double,
+        appendBubbles: Bool,
+        sourceLang: ComicSourceLanguage,
+        engineMode: TranslationEngineMode,
+        frameInfo: WKFrameInfo?
+    ) async -> WebImageTranslationPayload? {
+        guard let wv = webView,
+              let coordinator = translationCoordinator,
+              wv.bounds.width >= 100,
+              wv.bounds.height >= 100,
+              rectW >= 120,
+              rectH >= 38,
+              viewportW >= 100,
+              viewportH >= 100 else {
+            return nil
+        }
+
+        let visLeft = max(0.0, rectX)
+        let visTop = max(0.0, rectY)
+        let visRight = min(viewportW, rectX + rectW)
+        let visBottom = min(viewportH, rectY + rectH)
+        let visW = visRight - visLeft
+        let visH = visBottom - visTop
+
+        guard visW >= 110, visH >= 36 else {
+            return nil
+        }
+
+        let subOffsetX = max(0.0, min(1.0, (visLeft - rectX) / rectW))
+        let subOffsetY = max(0.0, min(1.0, (visTop - rectY) / rectH))
+        let subScaleX = max(0.01, min(1.0 - subOffsetX, visW / rectW))
+        let subScaleY = max(0.01, min(1.0 - subOffsetY, visH / rectH))
+
+        let scaleX = Double(wv.bounds.width) / viewportW
+        let scaleY = Double(wv.bounds.height) / viewportH
+        let captureRect = CGRect(
+            x: visLeft * scaleX,
+            y: visTop * scaleY,
+            width: visW * scaleX,
+            height: visH * scaleY
+        ).intersection(wv.bounds)
+
+        guard !captureRect.isNull, captureRect.width >= 80, captureRect.height >= 30 else {
+            return nil
+        }
+
+        // Ẩn riêng nhãn spinner của đúng tấm ảnh này trong vài mili-giây khi chụp để OCR không đọc nhầm chữ "Đang dịch Offline..."
+        let hideJS = "window.__ComicTrans && window.__ComicTrans.setLayerHiddenForSnapshot(\"\(requestId)\", true);"
+        let showJS = "window.__ComicTrans && window.__ComicTrans.setLayerHiddenForSnapshot(\"\(requestId)\", false);"
+        if let frame = frameInfo {
+            wv.evaluateJavaScript(hideJS, in: frame, in: .page, completionHandler: nil)
+        } else {
+            wv.evaluateJavaScript(hideJS, completionHandler: nil)
+        }
+        defer {
+            if let frame = frameInfo {
+                wv.evaluateJavaScript(showJS, in: frame, in: .page, completionHandler: nil)
+            } else {
+                wv.evaluateJavaScript(showJS, completionHandler: nil)
+            }
+        }
+
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = captureRect
+        snapConfig.afterScreenUpdates = false
+        let retinaWidth = min(1160.0, max(540.0, Double(captureRect.width) * Double(UIScreen.main.scale)))
+        snapConfig.snapshotWidth = NSNumber(value: retinaWidth)
+
+        let capturedImage: UIImage? = await withCheckedContinuation { continuation in
+            wv.takeSnapshot(with: snapConfig) { img, _ in
+                continuation.resume(returning: img)
+            }
+        }
+
+        guard let snapshotUIImage = capturedImage else {
+            return nil
+        }
+
+        let sliceTag = "\(Int(subOffsetY * 100))_\(Int((subOffsetY + subScaleY) * 100))"
+        let snapOutcome = await coordinator.processComicImage(
+            snapshotUIImage,
+            imageKey: "wvsnap|\(imageKey)|\(sliceTag)",
+            sourceLanguage: sourceLang,
+            engineMode: engineMode
+        )
+        self.lastEngineLabel = snapOutcome.engineName
+
+        let remappedBubbles: [TranslatedBubble] = snapOutcome.bubbles.map { b in
+            TranslatedBubble(
+                id: "\(b.id)_\(sliceTag)",
+                normX: subOffsetX + b.normX * subScaleX,
+                normY: subOffsetY + b.normY * subScaleY,
+                normW: b.normW * subScaleX,
+                normH: b.normH * subScaleY,
+                originalText: b.originalText,
+                translatedText: b.translatedText,
+                backgroundHex: b.backgroundHex,
+                textHex: b.textHex,
+                isVerticalOrigin: b.isVerticalOrigin
+            )
+        }
+
+        let coveredMaxY = min(1.0, subOffsetY + subScaleY)
+        return WebImageTranslationPayload(
+            requestId: requestId,
+            imageKey: imageKey,
+            bubbles: remappedBubbles,
+            engineUsed: "\(snapOutcome.engineName) (Quét khung thật)",
+            errorMessage: snapOutcome.error,
+            partialCoveredMaxY: coveredMaxY < 0.94 ? coveredMaxY : 1.0,
+            appendBubbles: appendBubbles
+        )
+    }
+
+    private func sendPayloadToWeb(_ payload: WebImageTranslationPayload, frameInfo: WKFrameInfo? = nil) {
         guard let wv = webView,
               let jsonData = try? JSONEncoder().encode(payload),
               let jsonString = String(data: jsonData, encoding: .utf8) else {
             return
         }
         let js = "window.__ComicTrans && window.__ComicTrans.applyTranslation(\(jsonString));"
-        wv.evaluateJavaScript(js, completionHandler: nil)
+        if let frame = frameInfo {
+            wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
+        } else {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 }
 

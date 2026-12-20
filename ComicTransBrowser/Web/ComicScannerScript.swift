@@ -127,6 +127,7 @@ enum ComicScannerScript {
     static let source: String = #"""
     (function() {
       if (window.__ComicTrans) return;
+      if (window !== window.top && ((window.innerWidth || 0) < 250 || (window.innerHeight || 0) < 200)) return;
 
       const hostZapKey = "__ct_zap_" + (location.hostname || "default");
       function loadZapped() {
@@ -465,16 +466,93 @@ enum ComicScannerScript {
         }
       }, true);
 
-      function resolveImageURL(img) {
+      function isPlaceholderURL(raw) {
+        if (!raw) return true;
+        const s = String(raw).toLowerCase();
+        return (
+          s.startsWith("about:") ||
+          s.includes("1x1") ||
+          s.includes("blank.") ||
+          s.includes("spacer.") ||
+          s.includes("empty.gif") ||
+          /\/(loading|lazyload|placeholder|spinner|preload)([-_.]|\b)/.test(s)
+        );
+      }
+
+      function extractCssBgURL(el) {
+        if (!el || el.tagName === "IMG" || el.tagName === "CANVAS") return "";
+        const dataBg = el.getAttribute && (el.getAttribute("data-bg") || el.getAttribute("data-background"));
+        if (dataBg && !isPlaceholderURL(dataBg)) {
+          try { return new URL(dataBg.trim(), location.href).href; } catch (e) { return dataBg.trim(); }
+        }
+        let bg = (el.style && el.style.backgroundImage) || "";
+        if (!bg || bg === "none") {
+          const r = el.getBoundingClientRect();
+          if (r.width < 200 || r.height < 180 || el.children.length > 3) return "";
+          if (el.querySelector && el.querySelector("img, canvas")) return "";
+          try { bg = window.getComputedStyle(el).backgroundImage || ""; } catch (e) { bg = ""; }
+        }
+        if (!bg || bg === "none" || !bg.includes("url(")) return "";
+        const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+        if (!m || !m[1] || isPlaceholderURL(m[1])) return "";
+        try { return new URL(m[1].trim(), location.href).href; } catch (e) { return m[1].trim(); }
+      }
+
+      function isCanvasPainted(canvas) {
+        if (!canvas || canvas.tagName !== "CANVAS") return false;
+        const cw = canvas.width || 0;
+        const ch = canvas.height || 0;
+        if (cw < 180 || ch < 100) return false;
+        try {
+          const ctx = canvas.getContext("2d", { willReadFrequently: true }) || canvas.getContext("2d");
+          if (!ctx) {
+            // Canvas dùng WebGL để dựng trang truyện -> coi là đã vẽ
+            return true;
+          }
+          let firstSig = null;
+          let nonTransparentCount = 0;
+          const pts = [
+            [0.2, 0.2], [0.5, 0.2], [0.8, 0.2],
+            [0.3, 0.45], [0.5, 0.5], [0.7, 0.55],
+            [0.2, 0.78], [0.5, 0.8], [0.8, 0.82]
+          ];
+          for (const [fx, fy] of pts) {
+            const px = Math.min(cw - 1, Math.max(0, Math.floor(cw * fx)));
+            const py = Math.min(ch - 1, Math.max(0, Math.floor(ch * fy)));
+            const d = ctx.getImageData(px, py, 1, 1).data;
+            if (d[3] > 20) nonTransparentCount++;
+            const sig = (d[0] >> 3) + "_" + (d[1] >> 3) + "_" + (d[2] >> 3) + "_" + (d[3] >> 4);
+            if (firstSig === null) firstSig = sig;
+            else if (sig !== firstSig && nonTransparentCount >= 1) return true;
+          }
+          return false;
+        } catch (e) {
+          // Lỗi CORS SecurityError khi getImageData chứng tỏ trang web ĐÃ vẽ ảnh truyện từ CDN lên canvas!
+          return true;
+        }
+      }
+
+      function resolveImageURL(el) {
+        if (!el) return "";
+        if (el.tagName === "CANVAS") {
+          if (!el.__ctCanvasUid) {
+            el.__ctCanvasUid = "cv_" + (++state.reqSeq);
+          }
+          return "canvas://" + (location.host || "local") + location.pathname + "#" + el.__ctCanvasUid + "_" + (el.width || 0) + "x" + (el.height || 0);
+        }
+        if (el.tagName !== "IMG") {
+          return extractCssBgURL(el);
+        }
         const candidates = [
-          img.currentSrc, img.src,
-          img.getAttribute("data-src"), img.getAttribute("data-original"),
-          img.getAttribute("data-lazy-src"), img.getAttribute("data-echo"), img.getAttribute("data-url")
+          el.currentSrc, el.src,
+          el.getAttribute("data-src"), el.getAttribute("data-original"),
+          el.getAttribute("data-lazy-src"), el.getAttribute("data-lazy"),
+          el.getAttribute("data-echo"), el.getAttribute("data-url")
         ];
         for (const raw of candidates) {
           if (raw && typeof raw === "string") {
             const t = raw.trim();
-            if (t && !t.startsWith("about:") && !t.includes("1x1") && !t.includes("blank.gif") && !t.includes("spacer.")) {
+            if (t && !isPlaceholderURL(t)) {
               try { return new URL(t, location.href).href; } catch (e) { return t; }
             }
           }
@@ -482,14 +560,39 @@ enum ComicScannerScript {
         return "";
       }
 
-      function isComicImage(img) {
-        if (!img || img.tagName !== "IMG") return false;
-        if (img.classList.contains("__ct_ad_hidden__")) return false;
-        const src = (img.currentSrc || img.src || "").toLowerCase();
-        if (!src || src.endsWith(".svg") || src.includes("logo") || src.includes("avatar")) return false;
-        if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return false;
+      function isElementReady(el) {
+        if (!el) return false;
+        if (el.tagName === "IMG") {
+          const cur = el.currentSrc || el.src || "";
+          return el.complete && (el.naturalWidth || 0) > 120 && !isPlaceholderURL(cur);
+        }
+        if (el.tagName === "CANVAS") {
+          return isCanvasPainted(el);
+        }
+        return !!extractCssBgURL(el);
+      }
 
-        const parentA = img.closest("a[href]");
+      function getElementNaturalSize(el) {
+        if (!el) return { nw: 0, nh: 0 };
+        if (el.tagName === "IMG") return { nw: el.naturalWidth || 0, nh: el.naturalHeight || 0 };
+        if (el.tagName === "CANVAS") return { nw: el.width || 0, nh: el.height || 0 };
+        return { nw: 0, nh: 0 };
+      }
+
+      function queryComicElements() {
+        const set = new Set();
+        document.querySelectorAll("img, canvas, [style*='background-image'], [data-bg], [data-background]").forEach((el) => {
+          set.add(el);
+        });
+        return Array.from(set);
+      }
+
+      function isComicImage(img) {
+        if (!img) return false;
+        if (img.classList && img.classList.contains("__ct_ad_hidden__")) return false;
+        if (img.closest && img.closest("nav, header, footer, .__ct_ad_hidden__")) return false;
+
+        const parentA = img.closest ? img.closest("a[href]") : null;
         if (parentA) {
           const h = parentA.getAttribute("href") || parentA.href || "";
           if (isAdURL(h)) return false;
@@ -497,10 +600,26 @@ enum ComicScannerScript {
         }
 
         const rect = img.getBoundingClientRect();
+
+        if (img.tagName === "CANVAS") {
+          return rect.width >= 180 && rect.height >= 130 && (img.width || 0) >= 180 && (img.height || 0) >= 100;
+        }
+
+        if (img.tagName !== "IMG") {
+          const bgUrl = extractCssBgURL(img);
+          if (!bgUrl || bgUrl.endsWith(".svg") || isAdURL(bgUrl)) return false;
+          return rect.width >= 195 && rect.height >= 180;
+        }
+
+        const src = (img.currentSrc || img.src || "").toLowerCase();
+        if (!src || src.endsWith(".svg") || src.includes("logo") || src.includes("avatar") || isPlaceholderURL(src)) {
+          return false;
+        }
+
         const nw = img.naturalWidth || 0;
         const nh = img.naturalHeight || 0;
 
-        // Chỉ loại trừ ảnh động .gif dẹt ngang (banner quảng cáo), GIỮ LẠI toàn bộ ảnh truyện bị web cắt thành lát mỏng (ví dụ cao 50-180px)!
+        // Chỉ loại trừ ảnh động .gif dẹt ngang (banner quảng cáo), GIỮ LẠI toàn bộ ảnh truyện bị web cắt thành lát mỏng!
         if ((src.includes(".gif") || src.startsWith("data:image/gif")) && rect.width > rect.height * 1.9 && rect.height < 265) {
           return false;
         }
@@ -514,9 +633,12 @@ enum ComicScannerScript {
         if (!rec.layerEl) {
           const layer = document.createElement("div");
           layer.className = "__ct_img_layer__" + (state.overlaysVisible ? "" : " ct-hidden");
+          layer.dataset.ctReqId = rec.id;
           state.rootLayer.appendChild(layer);
           rec.layerEl = layer;
           resizeObserver.observe(img);
+        } else {
+          rec.layerEl.dataset.ctReqId = rec.id;
         }
         positionLayer(img, rec);
       }
@@ -758,57 +880,114 @@ enum ComicScannerScript {
         }
       }
 
-      async function tryExtractDataURL(img) {
-        const src = img.currentSrc || img.src || "";
+      async function blobToDataURL(blob) {
+        return await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(blob);
+        });
+      }
+
+      async function tryExtractDataURL(el) {
+        if (!el) return null;
+
+        // 1. Nếu trang truyện vẽ trên thẻ <canvas> (chống cào / ghép mảnh mảnh scrambled) -> xuất thẳng ảnh đã ghép!
+        if (el.tagName === "CANVAS") {
+          try {
+            const cw = el.width || 0;
+            const ch = el.height || 0;
+            if (!cw || !ch) return null;
+            if (cw <= 1220 && ch <= 14000) {
+              return el.toDataURL("image/jpeg", 0.88);
+            }
+            const scale = Math.min(1180 / cw, 13500 / ch, 1.0);
+            const off = document.createElement("canvas");
+            off.width = Math.max(32, Math.round(cw * scale));
+            off.height = Math.max(32, Math.round(ch * scale));
+            off.getContext("2d").drawImage(el, 0, 0, off.width, off.height);
+            return off.toDataURL("image/jpeg", 0.87);
+          } catch (e) {
+            return null;
+          }
+        }
+
+        const src = el.tagName === "IMG" ? (el.currentSrc || el.src || "") : extractCssBgURL(el);
+        if (!src) return null;
         if (src.startsWith("data:image/")) return src;
         if (src.startsWith("blob:")) {
           try {
             const resp = await fetch(src);
             const blob = await resp.blob();
-            return await new Promise((resolve) => {
-              const reader = new FileReader();
-              reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
-              reader.onerror = () => resolve(null);
-              reader.readAsDataURL(blob);
-            });
+            return await blobToDataURL(blob);
           } catch (e) {}
         }
-        try {
-          const nw = img.naturalWidth;
-          const nh = img.naturalHeight;
-          if (!nw || !nh) return null;
-          const scale = nw > 1200 ? (1200 / nw) : 1.0;
-          const cw = Math.round(nw * scale);
-          const ch = Math.round(nh * scale);
-          if (ch > 15000) return null;
-          const canvas = document.createElement("canvas");
-          canvas.width = cw;
-          canvas.height = ch;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0, cw, ch);
-          return canvas.toDataURL("image/jpeg", 0.86);
-        } catch (e) {
-          return null;
+
+        // 2. Thử xuất qua <canvas> nội bộ (hỗ trợ cả ảnh truyện dài >15.000px bằng cách thu nhẹ tỷ lệ an toàn)
+        if (el.tagName === "IMG") {
+          try {
+            const nw = el.naturalWidth;
+            const nh = el.naturalHeight;
+            if (nw && nh) {
+              const scale = Math.min(1180 / nw, 13500 / nh, 1.0);
+              const cw = Math.max(24, Math.round(nw * scale));
+              const ch = Math.max(24, Math.round(nh * scale));
+              const canvas = document.createElement("canvas");
+              canvas.width = cw;
+              canvas.height = ch;
+              const ctx = canvas.getContext("2d");
+              ctx.drawImage(el, 0, 0, cw, ch);
+              return canvas.toDataURL("image/jpeg", 0.86);
+            }
+          } catch (e) {}
         }
+
+        // 3. Thử lấy từ bộ đệm HTTP của chính WebKit (nếu server mở CORS kèm cookie phiên)
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 1400);
+          const resp = await fetch(src, { credentials: "include", cache: "force-cache", signal: ctrl.signal });
+          clearTimeout(timer);
+          if (resp.ok) {
+            const blob = await resp.blob();
+            if (blob && blob.size > 1200 && (blob.type || "").startsWith("image/")) {
+              return await blobToDataURL(blob);
+            }
+          }
+        } catch (e) {}
+
+        return null;
       }
 
       function enqueueImage(img, force) {
-        if (!img || !img.complete || !(img.naturalWidth > 120)) return;
+        if (!img || !isElementReady(img)) return;
         if (!isComicImage(img)) return;
 
-        const key = img.currentSrc || img.src || resolveImageURL(img);
+        const key = (img.tagName === "IMG" ? (img.currentSrc || img.src) : "") || resolveImageURL(img);
         if (!key) return;
 
         let rec = state.tracked.get(img);
         if (!rec) {
           const id = "img_" + (++state.reqSeq);
-          rec = { id, key, status: "idle", layerEl: null, bubbles: [] };
+          rec = {
+            id,
+            key,
+            status: "idle",
+            layerEl: null,
+            bubbles: [],
+            partialCoveredMaxY: 1.0,
+            forceSnapshotNext: false,
+            appendSnapshotNext: false
+          };
           state.tracked.set(img, rec);
           state.byImageId.set(id, { img, rec });
         } else if (rec.key !== key) {
           rec.key = key;
           rec.status = "idle";
           rec.bubbles = [];
+          rec.partialCoveredMaxY = 1.0;
+          rec.forceSnapshotNext = false;
+          rec.appendSnapshotNext = false;
           if (rec.layerEl) rec.layerEl.innerHTML = "";
         }
 
@@ -818,7 +997,9 @@ enum ComicScannerScript {
 
         rec.status = "queued";
         ensureLayerForRecord(img, rec);
-        rec.layerEl.innerHTML = `<div class="__ct_spinner_badge__">Chờ dịch...</div>`;
+        if (!rec.appendSnapshotNext) {
+          rec.layerEl.innerHTML = `<div class="__ct_spinner_badge__">Chờ dịch...</div>`;
+        }
 
         if (!state.queue.includes(img)) {
           state.queue.push(img);
@@ -845,24 +1026,44 @@ enum ComicScannerScript {
 
           rec.status = "processing";
           state.inflightCount++;
-          if (rec.layerEl) {
+          if (rec.layerEl && !rec.appendSnapshotNext) {
             rec.layerEl.innerHTML = `<div class="__ct_spinner_badge__">Đang dịch Offline...</div>`;
           }
           reportStats();
 
+          const wantForceSnap = !!rec.forceSnapshotNext;
+          const wantAppendSnap = !!rec.appendSnapshotNext;
+          rec.forceSnapshotNext = false;
+          rec.appendSnapshotNext = false;
+
           (async () => {
-            const dataUrl = await tryExtractDataURL(img);
-            if ((rec.key || "").startsWith("blob:") && dataUrl) {
+            const dataUrl = wantForceSnap ? null : await tryExtractDataURL(img);
+            if (((rec.key || "").startsWith("blob:") || (rec.key || "").startsWith("canvas://")) && dataUrl) {
               rec.blobDataUrl = dataUrl;
             }
+            const rect = img.getBoundingClientRect();
+            const nat = getElementNaturalSize(img);
+            const urlForFetch = (rec.key || "").startsWith("canvas://") ? "" : rec.key;
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
               window.webkit.messageHandlers.comicTrans.postMessage({
                 type: "translateImage",
                 requestId: rec.id,
                 imageKey: rec.key,
-                imageUrl: rec.key,
+                imageUrl: urlForFetch,
                 pageUrl: location.href,
-                dataUrl: dataUrl
+                dataUrl: dataUrl,
+                tagName: img.tagName || "IMG",
+                naturalWidth: nat.nw,
+                naturalHeight: nat.nh,
+                forceSnapshot: wantForceSnap,
+                appendBubbles: wantAppendSnap,
+                rectX: rect.left,
+                rectY: rect.top,
+                rectW: rect.width,
+                rectH: rect.height,
+                viewportW: window.innerWidth || screen.width || 390,
+                viewportH: window.innerHeight || screen.height || 780,
+                isMainFrame: (window === window.top)
               });
             }
           })();
@@ -871,14 +1072,19 @@ enum ComicScannerScript {
 
       function reportStats() {
         let doneCount = 0;
+        let bubbleCount = 0;
         let pendingCount = state.queue.length + state.inflightCount;
         state.tracked.forEach((rec) => {
-          if (rec.status === "done") doneCount++;
+          if (rec.status === "done") {
+            doneCount++;
+            bubbleCount += Array.isArray(rec.bubbles) ? rec.bubbles.length : 0;
+          }
         });
         if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
           window.webkit.messageHandlers.comicTrans.postMessage({
             type: "stats",
             doneCount: doneCount,
+            bubbleCount: bubbleCount,
             pendingCount: pendingCount
           });
         }
@@ -959,24 +1165,28 @@ enum ComicScannerScript {
         let doneCount = 0;
         let totalComicCount = 0;
 
-        const imgs = document.querySelectorAll("img");
-        imgs.forEach((img) => {
-          if (img.classList.contains("__ct_ad_hidden__")) return;
-          if (img.closest("nav, header, footer, .__ct_ad_hidden__")) return;
+        const candidates = queryComicElements();
+        candidates.forEach((img) => {
+          if (img.classList && img.classList.contains("__ct_ad_hidden__")) return;
+          if (img.closest && img.closest("nav, header, footer, .__ct_ad_hidden__")) return;
 
           const r = img.getBoundingClientRect();
           if (limitToActiveBand && (r.bottom < -220 || r.top > window.innerHeight + 150)) {
             return;
           }
 
-          if (!img.complete || !(img.naturalWidth > 0)) {
-            if (isPotentialLoadingComicImage(img)) {
+          if (!isElementReady(img)) {
+            if (img.tagName === "IMG" && isPotentialLoadingComicImage(img)) {
               loadingCount++;
+            } else if (img.tagName === "CANVAS" && r.width >= 180 && r.height >= 130) {
+              const now = Date.now();
+              if (!img.__ctLoadWaitStart) img.__ctLoadWaitStart = now;
+              if (now - img.__ctLoadWaitStart < 8000) loadingCount++;
             }
             return;
           }
 
-          if (!(img.naturalWidth > 120) || !isComicImage(img)) return;
+          if (!isComicImage(img)) return;
           totalComicCount++;
           enqueueImage(img, false);
 
@@ -1190,7 +1400,19 @@ enum ComicScannerScript {
 
         const { img, rec } = entry;
         rec.status = payload.errorMessage ? "error" : "done";
-        rec.bubbles = payload.bubbles || [];
+        const incoming = payload.bubbles || [];
+        if (payload.appendBubbles && Array.isArray(rec.bubbles) && rec.bubbles.length > 0) {
+          const minNewY = rec.partialCoveredMaxY ? (rec.partialCoveredMaxY - 0.04) : 0;
+          const filteredNew = incoming.filter((nb) => nb.normY >= minNewY);
+          rec.bubbles = rec.bubbles.concat(filteredNew);
+        } else {
+          rec.bubbles = incoming;
+        }
+        if (typeof payload.partialCoveredMaxY === "number") {
+          rec.partialCoveredMaxY = Math.max(rec.partialCoveredMaxY === 1.0 && !payload.appendBubbles ? 0 : rec.partialCoveredMaxY, payload.partialCoveredMaxY);
+        } else if (!payload.errorMessage) {
+          rec.partialCoveredMaxY = 1.0;
+        }
         ensureLayerForRecord(img, rec);
         rec.layerEl.innerHTML = "";
 
@@ -1274,9 +1496,11 @@ enum ComicScannerScript {
         if (!state.autoTranslate) return;
         for (const entry of entries) {
           if (entry.isIntersecting) {
-            const img = entry.target;
-            if (img.complete && img.naturalWidth > 120) {
-              enqueueImage(img, false);
+            const el = entry.target;
+            if (isElementReady(el)) {
+              enqueueImage(el, false);
+            } else if (el.tagName === "CANVAS") {
+              setTimeout(() => { if (isElementReady(el)) enqueueImage(el, false); }, 420);
             }
           }
         }
@@ -1294,21 +1518,32 @@ enum ComicScannerScript {
         if (!img || img.__ctWatched) return;
         img.__ctWatched = true;
         io.observe(img);
-        img.addEventListener("load", () => {
-          sweepVisualAds();
-          scheduleSyncAllPositions();
-          if (state.autoTranslate) {
-            const rect = img.getBoundingClientRect();
-            if (rect.bottom >= -1000 && rect.top <= window.innerHeight + 2800) {
-              enqueueImage(img, false);
+        if (img.tagName === "IMG") {
+          img.addEventListener("load", () => {
+            sweepVisualAds();
+            scheduleSyncAllPositions();
+            if (state.autoTranslate) {
+              const rect = img.getBoundingClientRect();
+              if (rect.bottom >= -1000 && rect.top <= window.innerHeight + 2800) {
+                enqueueImage(img, false);
+              }
             }
-          }
-        });
+          });
+        } else if (img.tagName === "CANVAS") {
+          setTimeout(() => {
+            if (state.autoTranslate && isElementReady(img)) {
+              const rect = img.getBoundingClientRect();
+              if (rect.bottom >= -800 && rect.top <= window.innerHeight + 2200) {
+                enqueueImage(img, false);
+              }
+            }
+          }, 450);
+        }
       }
 
       function scanDOMForImages() {
         sweepVisualAds();
-        document.querySelectorAll("img").forEach(watchImage);
+        queryComicElements().forEach(watchImage);
       }
 
       const mo = new MutationObserver((mutations) => {
@@ -1318,17 +1553,21 @@ enum ComicScannerScript {
             m.addedNodes.forEach((node) => {
               if (node.nodeType === 1) {
                 added = true;
-                if (node.tagName === "IMG") watchImage(node);
-                else if (node.querySelectorAll) node.querySelectorAll("img").forEach(watchImage);
+                if (node.tagName === "IMG" || node.tagName === "CANVAS") watchImage(node);
+                else if (node.querySelectorAll) {
+                  node.querySelectorAll("img, canvas, [style*='background-image'], [data-bg]").forEach(watchImage);
+                }
               }
             });
-          } else if (m.type === "attributes" && m.target && m.target.tagName === "IMG") {
-            const img = m.target;
-            watchImage(img);
-            if (state.autoTranslate && img.complete && img.naturalWidth > 120) {
-              const rect = img.getBoundingClientRect();
-              if (rect.bottom >= -800 && rect.top <= window.innerHeight + 2600) {
-                enqueueImage(img, false);
+          } else if (m.type === "attributes" && m.target && m.target.nodeType === 1) {
+            const el = m.target;
+            if (el.tagName === "IMG" || el.tagName === "CANVAS" || (el.style && el.style.backgroundImage)) {
+              watchImage(el);
+              if (state.autoTranslate && isElementReady(el)) {
+                const rect = el.getBoundingClientRect();
+                if (rect.bottom >= -800 && rect.top <= window.innerHeight + 2600) {
+                  enqueueImage(el, false);
+                }
               }
             }
           }
@@ -1364,6 +1603,23 @@ enum ComicScannerScript {
       window.addEventListener("scroll", () => {
         scheduleSyncAllPositions();
         scheduleReportPageState();
+        // Nếu có ảnh dài dùng chế độ chụp trực tiếp khung màn hình (chống Hotlink/Canvas) vừa cuộn lộ phần dưới -> chụp dịch nối tiếp luôn!
+        if (state.autoTranslate) {
+          const viewH = window.innerHeight || 780;
+          state.tracked.forEach((rec, el) => {
+            if (rec.status === "done" && typeof rec.partialCoveredMaxY === "number" && rec.partialCoveredMaxY < 0.94) {
+              const r = el.getBoundingClientRect();
+              if (r.height > 80 && r.bottom > 40 && r.top < viewH - 40) {
+                const visEndRatio = Math.min(1.0, (Math.min(viewH, r.bottom) - r.top) / r.height);
+                if (visEndRatio > rec.partialCoveredMaxY + 0.14) {
+                  rec.forceSnapshotNext = true;
+                  rec.appendSnapshotNext = true;
+                  enqueueImage(el, true);
+                }
+              }
+            }
+          });
+        }
         let doneCount = 0;
         state.tracked.forEach((rec) => { if (rec.status === "done") doneCount++; });
         checkManualScrollChapterCompletion(doneCount, state.queue.length + state.inflightCount);
@@ -1439,16 +1695,37 @@ enum ComicScannerScript {
           document.querySelectorAll(".__ct_ad_hidden__").forEach((el) => el.classList.remove("__ct_ad_hidden__"));
           sweepVisualAds();
         },
-        translateVisibleNow: function() {
+        setLayerHiddenForSnapshot: function(reqId, hidden) {
+          const entry = state.byImageId.get(reqId);
+          if (entry && entry.rec && entry.rec.layerEl) {
+            entry.rec.layerEl.style.visibility = hidden ? "hidden" : "visible";
+          }
+        },
+        translateVisibleNow: function(userForced) {
           wakeLazyImagesNearViewport();
           scanDOMForImages();
           const viewH = Math.max(window.innerHeight || 0, screen.height || 800);
-          const imgs = Array.from(document.querySelectorAll("img"));
-          for (const img of imgs) {
-            if (!img.complete || img.naturalWidth <= 120) continue;
-            const rect = img.getBoundingClientRect();
-            if (rect.bottom >= -600 && rect.top <= viewH + 2800) {
-              enqueueImage(img, false);
+          const candidates = queryComicElements();
+          for (const el of candidates) {
+            if (!isElementReady(el)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.bottom >= -400 && rect.top <= viewH + 2600) {
+              const rec = state.tracked.get(el);
+              if (
+                userForced &&
+                rec &&
+                rec.status === "done" &&
+                (!rec.bubbles || rec.bubbles.length === 0) &&
+                rect.bottom > 20 &&
+                rect.top < viewH - 20
+              ) {
+                // Nếu người dùng tự bấm nút Dịch trên trang bị chặn tải ngầm (0 chữ) -> ép chụp trực tiếp màn hình thật của khung đó để quét OCR!
+                rec.forceSnapshotNext = true;
+                rec.appendSnapshotNext = false;
+                enqueueImage(el, true);
+              } else {
+                enqueueImage(el, false);
+              }
             }
           }
         },
@@ -1694,9 +1971,9 @@ enum ComicScannerScript {
           const pages = [];
           const seen = new Set();
           const full = auditComicImages(false, false);
-          const imgs = Array.from(document.querySelectorAll("img"));
-          for (const img of imgs) {
-            if (img.classList.contains("__ct_ad_hidden__")) continue;
+          const candidates = queryComicElements();
+          for (const img of candidates) {
+            if (img.classList && img.classList.contains("__ct_ad_hidden__")) continue;
             const url = resolveImageURL(img);
             if (!url || isAdURL(url)) continue;
             if (!isComicImage(img)) continue;
@@ -1705,8 +1982,8 @@ enum ComicScannerScript {
             const rec = state.tracked.get(img);
             const inlineDataUrl = url.startsWith("data:image/")
               ? url
-              : (url.startsWith("blob:") && rec && rec.blobDataUrl ? rec.blobDataUrl : null);
-            if (url.startsWith("blob:") && !inlineDataUrl) continue;
+              : ((url.startsWith("blob:") || url.startsWith("canvas://")) && rec && rec.blobDataUrl ? rec.blobDataUrl : null);
+            if ((url.startsWith("blob:") || url.startsWith("canvas://")) && !inlineDataUrl) continue;
 
             seen.add(url);
             const bubbles = (rec && rec.status === "done" && Array.isArray(rec.bubbles)) ? rec.bubbles : null;

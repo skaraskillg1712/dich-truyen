@@ -145,6 +145,9 @@ enum ImageSlicerAndOCR {
             request.automaticallyDetectsLanguage = false
             request.recognitionLanguages = langs
         } else {
+            // Khi để Tự động (AUTO), truyền đủ danh sách Trung - Hàn - Nhật - Anh kèm automaticallyDetectsLanguage = true
+            // để Apple Vision không bị mặc định thiên vị mỗi chữ Latin trên máy cài giao diện Tiếng Việt!
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "ko-KR", "ja-JP", "en-US"]
             request.automaticallyDetectsLanguage = true
         }
 
