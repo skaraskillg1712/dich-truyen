@@ -1290,9 +1290,13 @@ extension BrowserViewModel: WKScriptMessageHandler {
                     )
                     self.lastEngineLabel = outcome.engineName
 
-                    // Nếu phải tải qua URLSession (dataUrl == nil) mà ra 0 chữ trên ảnh đang hiện ngay trước mắt ->
-                    // tự động chụp kiểm chứng trực tiếp từ màn hình WKWebView (phòng trường hợp server trả ảnh rỗng Anti-Hotlink hoặc mảnh ghép)!
-                    if dataUrl == nil && outcome.bubbles.isEmpty && outcome.error == nil && isMainFrame {
+                    // Nếu phải tải qua URLSession (dataUrl == nil) mà ra 0 chữ trên ảnh có chi tiết vẽ (KHÔNG phải khoảng trắng chuyển cảnh!) ->
+                    // tự động chụp kiểm chứng trực tiếp từ màn hình WKWebView (phòng trường hợp server trả ảnh giả Anti-Hotlink hoặc mảnh ghép)!
+                    if dataUrl == nil
+                        && outcome.bubbles.isEmpty
+                        && outcome.error == nil
+                        && isMainFrame
+                        && !ImageSlicerAndOCR.isNearlyBlankSolidImage(uiImage) {
                         if let snapPayload = await self.tryTranslateViaWebViewSnapshot(
                             requestId: requestId,
                             imageKey: imageKey,

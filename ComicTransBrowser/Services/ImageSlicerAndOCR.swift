@@ -74,6 +74,46 @@ enum ImageSlicerAndOCR {
         return slices
     }
 
+    /// Nhận diện siêu tốc (~0.15ms) các khúc tranh trống (trắng tinh / đen tuyền / nền trơn không có nét chữ) để bỏ qua ngay, không tốn thời gian quét OCR vô ích!
+    static func isNearlyBlankSolidImage(_ image: UIImage) -> Bool {
+        guard let cg = image.cgImage else { return false }
+        return isNearlyBlankSolidCGImage(cg)
+    }
+
+    static func isNearlyBlankSolidCGImage(_ cgImage: CGImage) -> Bool {
+        let sampleSide = 24
+        var pixels = [UInt8](repeating: 0, count: sampleSide * sampleSide)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleSide,
+            height: sampleSide,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSide,
+            space: graySpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return false
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSide, height: sampleSide))
+
+        var minVal: UInt8 = 255
+        var maxVal: UInt8 = 0
+        for row in 1..<(sampleSide - 1) {
+            let rowBase = row * sampleSide
+            for col in 1..<(sampleSide - 1) {
+                let v = pixels[rowBase + col]
+                if v < minVal { minVal = v }
+                if v > maxVal { maxVal = v }
+                if Int(maxVal) - Int(minVal) > 12 {
+                    return false
+                }
+            }
+        }
+        return (Int(maxVal) - Int(minVal)) <= 12
+    }
+
     /// Chạy Apple Vision OCR hoàn toàn Offline kèm autoreleasepool giải phóng RAM ngay sau từng lát cắt
     static func recognizeLines(
         in cgImage: CGImage,
@@ -84,6 +124,11 @@ enum ImageSlicerAndOCR {
             let height = cgImage.height
             guard width >= 36, height >= 28 else { return [] }
 
+            // Khúc ảnh trắng trơn / đen trơn không có chữ -> lướt qua tức thì trong 0.15ms!
+            if isNearlyBlankSolidCGImage(cgImage) {
+                return []
+            }
+
             let slices = computeSlices(imageWidth: width, imageHeight: height)
             var rawLines: [OCRTextLine] = []
 
@@ -91,6 +136,11 @@ enum ImageSlicerAndOCR {
                 let sliceLines: [OCRTextLine] = try autoreleasepool {
                     let cropRect = CGRect(x: 0, y: slice.yOffset, width: width, height: slice.height)
                     guard let sliceCG = cgImage.cropping(to: cropRect) else { return [] }
+
+                    // Lát cắt trung gian là khoảng trắng chuyển cảnh -> bỏ qua luôn không quét OCR
+                    if isNearlyBlankSolidCGImage(sliceCG) {
+                        return []
+                    }
 
                     return try recognizeSingleSlice(
                         sliceCG: sliceCG,

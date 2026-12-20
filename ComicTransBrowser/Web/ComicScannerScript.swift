@@ -161,6 +161,8 @@ enum ComicScannerScript {
         autoPilotActive: false,
         lastAutoTickTs: 0,
         autoPilotBottomTicks: 0,
+        autoPilotLastCheckY: -1,
+        autoPilotSameYStallTicks: 0,
         maxAutoPilotScrollY: 0,
         maxAutoPilotPercent: 0,
         manualFinishNotifiedForUrl: "",
@@ -189,6 +191,24 @@ enum ComicScannerScript {
         "shope.ee", "lazada.", "vt.tiktok.com", "itunes.apple.com", "apps.apple.com",
         "bit.ly/", "t.me/"
       ];
+
+      function getViewportHeight() {
+        const ih = window.innerHeight || 0;
+        const ch = (document.documentElement && document.documentElement.clientHeight) || 0;
+        if (ih > 80 && ch > 80) return Math.min(ih, ch);
+        if (ih > 80) return ih;
+        if (ch > 80) return ch;
+        return 620;
+      }
+
+      function getViewportWidth() {
+        const iw = window.innerWidth || 0;
+        const cw = (document.documentElement && document.documentElement.clientWidth) || 0;
+        if (iw > 80 && cw > 80) return Math.min(iw, cw);
+        if (iw > 80) return iw;
+        if (cw > 80) return cw;
+        return 390;
+      }
 
       function getRootHost(h) {
         const p = String(h || "").toLowerCase().split(".").filter(Boolean);
@@ -521,14 +541,16 @@ enum ComicScannerScript {
           const ctx = canvas.getContext("2d", { willReadFrequently: true }) || canvas.getContext("2d");
           if (!ctx) {
             // Canvas dùng WebGL để dựng trang truyện -> coi là đã vẽ
+            canvas.__ctSolidBlank = false;
             return true;
           }
           let firstSig = null;
           let nonTransparentCount = 0;
           const pts = [
-            [0.2, 0.2], [0.5, 0.2], [0.8, 0.2],
-            [0.3, 0.45], [0.5, 0.5], [0.7, 0.55],
-            [0.2, 0.78], [0.5, 0.8], [0.8, 0.82]
+            [0.2, 0.15], [0.5, 0.15], [0.8, 0.15],
+            [0.25, 0.38], [0.5, 0.40], [0.75, 0.42],
+            [0.25, 0.62], [0.5, 0.64], [0.75, 0.66],
+            [0.2, 0.85], [0.5, 0.85], [0.8, 0.85]
           ];
           for (const [fx, fy] of pts) {
             const px = Math.min(cw - 1, Math.max(0, Math.floor(cw * fx)));
@@ -536,12 +558,23 @@ enum ComicScannerScript {
             const d = ctx.getImageData(px, py, 1, 1).data;
             if (d[3] > 20) nonTransparentCount++;
             const sig = (d[0] >> 3) + "_" + (d[1] >> 3) + "_" + (d[2] >> 3) + "_" + (d[3] >> 4);
-            if (firstSig === null) firstSig = sig;
-            else if (sig !== firstSig && nonTransparentCount >= 1) return true;
+            if (firstSig === null) {
+              firstSig = sig;
+            } else if (sig !== firstSig && nonTransparentCount >= 1) {
+              canvas.__ctSolidBlank = false;
+              return true;
+            }
+          }
+          // Nếu 100% điểm kiểm tra đều đã tô màu đục đồng nhất (khúc tranh khoảng trắng / nền đen chuyển cảnh không có chữ!) ->
+          // coi là ĐÃ VẼ XONG và đánh dấu trống để bỏ qua ngay trong 0ms (không bị kẹt 8 giây chờ vẽ)!
+          if (nonTransparentCount >= pts.length) {
+            canvas.__ctSolidBlank = true;
+            return true;
           }
           return false;
         } catch (e) {
           // Lỗi CORS SecurityError khi getImageData chứng tỏ trang web ĐÃ vẽ ảnh truyện từ CDN lên canvas!
+          canvas.__ctSolidBlank = false;
           return true;
         }
       }
@@ -1005,6 +1038,7 @@ enum ComicScannerScript {
             usesBandCoverage: false,
             coveredBands: null,
             lastSnapScrollY: null,
+            bandSnapCount: 0,
             forceSnapshotNext: false,
             appendSnapshotNext: false
           };
@@ -1017,9 +1051,18 @@ enum ComicScannerScript {
           rec.usesBandCoverage = false;
           rec.coveredBands = null;
           rec.lastSnapScrollY = null;
+          rec.bandSnapCount = 0;
           rec.forceSnapshotNext = false;
           rec.appendSnapshotNext = false;
           if (rec.layerEl) rec.layerEl.innerHTML = "";
+        }
+
+        // Khung <canvas> trắng trơn / đen trơn không có nét chữ -> đánh dấu xong ngay trong 0ms, không bị kẹt cố dịch!
+        if (img.tagName === "CANVAS" && img.__ctSolidBlank && !force) {
+          rec.status = "done";
+          rec.bubbles = [];
+          reportStats();
+          return;
         }
 
         if (!force && (rec.status === "queued" || rec.status === "processing" || rec.status === "done")) {
@@ -1092,8 +1135,8 @@ enum ComicScannerScript {
                 rectY: rect.top,
                 rectW: rect.width,
                 rectH: rect.height,
-                viewportW: window.innerWidth || screen.width || 390,
-                viewportH: window.innerHeight || screen.height || 780,
+                viewportW: getViewportWidth(),
+                viewportH: getViewportHeight(),
                 isMainFrame: (window === window.top)
               });
             }
@@ -1182,19 +1225,25 @@ enum ComicScannerScript {
           img.getAttribute("data-echo") ||
           img.getAttribute("data-url")
         );
+        // Nếu thẻ <img> đã tải xong hoàn tất (complete === true) mà kích thước gốc <= 120px và không có link lazy-load
+        // -> chắc chắn là ảnh đệm khoảng trống (spacer 1x1) hoặc ảnh lỗi của web, BỎ QUA NGAY 0ms không bao giờ đứng chờ!
+        if (img.complete && (img.naturalWidth || 0) <= 120 && !hasLazyAttr) {
+          return false;
+        }
         const r = img.getBoundingClientRect();
         if (r.width < 140 && r.height < 100 && !hasLazyAttr) return false;
         const now = Date.now();
         if (!img.__ctLoadWaitStart) img.__ctLoadWaitStart = now;
-        return (now - img.__ctLoadWaitStart) < 13000;
+        return (now - img.__ctLoadWaitStart) < 4200;
       }
 
-      // Kiểm toán toàn bộ ảnh truyện (hoặc dải khung hình đang quét hiện tại) để ĐẢM BẢO 100% ảnh đã dịch xong mới kéo tiếp / lưu!
+      // Kiểm toán toàn bộ ảnh truyện (hoặc dải khung hình đang thực sự nằm trên màn hình) để ĐẢM BẢO dịch xong mà KHÔNG BỊ KẸT ở khoảng trống!
       function auditComicImages(limitToActiveBand, allowAutoRetry) {
         let loadingCount = 0;
         let untranslatedCount = 0;
         let doneCount = 0;
         let totalComicCount = 0;
+        const viewH = getViewportHeight();
 
         const candidates = queryComicElements();
         candidates.forEach((img) => {
@@ -1202,7 +1251,9 @@ enum ComicScannerScript {
           if (img.closest && img.closest("nav, header, footer, .__ct_ad_hidden__")) return;
 
           const r = img.getBoundingClientRect();
-          if (limitToActiveBand && (r.bottom < -220 || r.top > window.innerHeight + 150)) {
+          // QUAN TRỌNG: Khi đang kiểm tra khung hiện tại để cuộn tiếp, CHỈ xét các phần tử thực sự đã lọt vào màn hình (24px .. viewH - 24px).
+          // Tuyệt đối không chờ ảnh nằm mấp mé dưới đáy màn hình (chưa vào viewport nên lazy-loader của web chưa kích hoạt tải)!
+          if (limitToActiveBand && (r.bottom <= 24 || r.top >= viewH - 24)) {
             return;
           }
 
@@ -1212,7 +1263,7 @@ enum ComicScannerScript {
             } else if (img.tagName === "CANVAS" && r.width >= 180 && r.height >= 130) {
               const now = Date.now();
               if (!img.__ctLoadWaitStart) img.__ctLoadWaitStart = now;
-              if (now - img.__ctLoadWaitStart < 8000) loadingCount++;
+              if (now - img.__ctLoadWaitStart < 3000) loadingCount++;
             }
             return;
           }
@@ -1279,13 +1330,17 @@ enum ComicScannerScript {
         if (state.adBlock) sweepVisualAds();
         wakeLazyImagesNearViewport();
 
-        const viewH = Math.max(window.innerHeight || 0, screen.height || 780);
+        const viewH = getViewportHeight();
         const docH = Math.max(
           document.documentElement.scrollHeight || 1,
           (document.body && document.body.scrollHeight) || 1
         );
         const maxScroll = Math.max(1, docH - viewH);
         const curY = Math.max(0, Math.round(window.scrollY || 0));
+        if (Math.abs(curY - state.autoPilotLastCheckY) >= 6) {
+          state.autoPilotLastCheckY = curY;
+          state.autoPilotSameYStallTicks = 0;
+        }
         const rawPercent = Math.min(100, Math.round((curY / maxScroll) * 100));
         state.maxAutoPilotScrollY = Math.max(state.maxAutoPilotScrollY, curY);
         state.maxAutoPilotPercent = Math.max(state.maxAutoPilotPercent, rawPercent);
@@ -1294,24 +1349,40 @@ enum ComicScannerScript {
 
         if (!atBottom) {
           state.autoPilotBottomTicks = 0;
-          enqueueUncoveredVisibleSnapshotBands(true);
+          enqueueUncoveredVisibleSnapshotBands(false);
           const seenAudit = auditComicImages(true, true);
           const allAudit = auditComicImages(false, false);
           const blockingHere = seenAudit.loadingCount + seenAudit.untranslatedCount;
 
           if (blockingHere > 0) {
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
-              window.webkit.messageHandlers.comicTrans.postMessage({
-                type: "autoPilotProgress",
-                phase: "waiting_viewport",
-                percent: percent,
-                scrollY: state.maxAutoPilotScrollY,
-                doneCount: allAudit.doneCount,
-                totalCount: Math.max(allAudit.totalComicCount, seenAudit.totalComicCount),
-                pendingCount: blockingHere
-              });
+            state.autoPilotSameYStallTicks++;
+            // Nếu đứng tại một khoảng trống quá ~2 giây mà KHÔNG có ảnh nào đang dịch trong hàng đợi (web chờ sự kiện cuộn mới nhả ảnh) ->
+            // tự động nhích nhẹ 56px giống hệt thao tác tay kéo xuống một xíu để trang chạy tiếp!
+            if (state.inflightCount === 0 && state.queue.length === 0 && state.autoPilotSameYStallTicks === 4) {
+              const nudgeY = Math.min(maxScroll, curY + 56);
+              if (nudgeY > curY) {
+                window.scrollTo(0, nudgeY);
+                try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
+              }
             }
-            return;
+            // Bảo hiểm chống kẹt tuyệt đối: không bao giờ kẹt quá ~5 giây tại một điểm!
+            if (state.autoPilotSameYStallTicks < 10) {
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+                window.webkit.messageHandlers.comicTrans.postMessage({
+                  type: "autoPilotProgress",
+                  phase: "waiting_viewport",
+                  percent: percent,
+                  scrollY: state.maxAutoPilotScrollY,
+                  doneCount: allAudit.doneCount,
+                  totalCount: Math.max(allAudit.totalComicCount, seenAudit.totalComicCount),
+                  pendingCount: blockingHere
+                });
+              }
+              return;
+            }
+            state.autoPilotSameYStallTicks = 0;
+          } else {
+            state.autoPilotSameYStallTicks = 0;
           }
 
           if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
@@ -1326,7 +1397,7 @@ enum ComicScannerScript {
             });
           }
 
-          const stepPx = Math.max(210, Math.round(viewH * 0.54));
+          const stepPx = Math.max(210, Math.round(viewH * 0.56));
           const targetY = Math.min(maxScroll, curY + stepPx);
           window.scrollTo(0, targetY);
           try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
@@ -1339,13 +1410,13 @@ enum ComicScannerScript {
           if ((viewH + window.scrollY) < (refreshedDocH - 95)) {
             state.autoPilotBottomTicks = 0;
             const newMax = Math.max(1, refreshedDocH - viewH);
-            const nextY = Math.min(newMax, Math.round(window.scrollY + Math.max(210, viewH * 0.54)));
+            const nextY = Math.min(newMax, Math.round(window.scrollY + Math.max(210, viewH * 0.56)));
             window.scrollTo(0, nextY);
             try { window.dispatchEvent(new Event("scroll")); } catch (e) {}
             return;
           }
 
-          enqueueUncoveredVisibleSnapshotBands(true);
+          enqueueUncoveredVisibleSnapshotBands(false);
           const full = auditComicImages(false, true);
           const remaining = full.loadingCount + full.untranslatedCount + state.queue.length + state.inflightCount;
 
@@ -1466,9 +1537,9 @@ enum ComicScannerScript {
         return merged;
       }
 
-      // Theo dõi 20 dải ngang hai chiều (cuộn xuống lẫn cuộn ngược lên) trên ảnh chống Hotlink / Canvas để KHÔNG SÓT BẤT KỲ Ô THOẠI NÀO!
-      function enqueueUncoveredVisibleSnapshotBands(ignoreScrollDelta) {
-        const viewH = Math.max(window.innerHeight || 0, screen.height || 780);
+      // Theo dõi 20 dải ngang hai chiều (cuộn xuống lẫn cuộn ngược lên) trên ảnh chống Hotlink / Canvas để KHÔNG SÓT CHỮ và KHÔNG BAO GIỜ LẶP KẸT TẠI MỘT CHỖ!
+      function enqueueUncoveredVisibleSnapshotBands(userForced) {
+        const viewH = getViewportHeight();
         const curScrollY = Math.round(window.scrollY || 0);
         let enqueuedCount = 0;
 
@@ -1482,8 +1553,14 @@ enum ComicScannerScript {
           if (r.width < 110 || r.height < 40) return;
           if (r.bottom <= 40 || r.top >= viewH - 40) return;
 
-          const hasAnyCovered = rec.coveredBands.some(Boolean);
-          if (!ignoreScrollDelta && hasAnyCovered && typeof rec.lastSnapScrollY === "number" && Math.abs(curScrollY - rec.lastSnapScrollY) < 26) {
+          // Tuyệt đối không bao giờ chụp lặp lại cùng một vị trí cuộn (tránh kẹt vô tận ở các khúc tranh trống không có chữ)!
+          if (!userForced && typeof rec.lastSnapScrollY === "number" && Math.abs(curScrollY - rec.lastSnapScrollY) < 36) {
+            return;
+          }
+
+          const maxAllowedSnaps = Math.max(8, Math.ceil((r.height || 800) / 180));
+          if (!userForced && (rec.bandSnapCount || 0) >= maxAllowedSnaps) {
+            rec.coveredBands.fill(true);
             return;
           }
 
@@ -1512,6 +1589,7 @@ enum ComicScannerScript {
 
           if (foundUncovered) {
             rec.lastSnapScrollY = curScrollY;
+            rec.bandSnapCount = (rec.bandSnapCount || 0) + 1;
             rec.forceSnapshotNext = true;
             rec.appendSnapshotNext = true;
             enqueueImage(el, true);
@@ -1833,7 +1911,7 @@ enum ComicScannerScript {
           return;
         }
 
-        const viewH = Math.max(window.innerHeight || 0, screen.height || 780);
+        const viewH = getViewportHeight();
         const viewportMap = new Map();
         const offscreenMap = new Map();
 
@@ -2207,15 +2285,15 @@ enum ComicScannerScript {
             ry: r.top,
             rw: r.width,
             rh: r.height,
-            vw: window.innerWidth || screen.width || 390,
-            vh: window.innerHeight || screen.height || 780
+            vw: getViewportWidth(),
+            vh: getViewportHeight()
           };
         },
         translateVisibleNow: function(userForced) {
           wakeLazyImagesNearViewport();
           scanDOMForImages();
           enqueueUncoveredVisibleSnapshotBands(!!userForced);
-          const viewH = Math.max(window.innerHeight || 0, screen.height || 800);
+          const viewH = getViewportHeight();
           const candidates = queryComicElements();
           for (const el of candidates) {
             if (!isElementReady(el)) continue;
@@ -2272,6 +2350,7 @@ enum ComicScannerScript {
             rec.usesBandCoverage = false;
             rec.coveredBands = null;
             rec.lastSnapScrollY = null;
+            rec.bandSnapCount = 0;
             rec.forceSnapshotNext = false;
             rec.appendSnapshotNext = false;
             rec.autoHealTries = 0;
