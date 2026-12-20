@@ -354,6 +354,10 @@ enum ComicScannerScript {
               display: none;
             }
             #__ct_zap_banner__.show { display: block !important; }
+            #__ct_root_layer__,
+            #__ct_root_layer__ * {
+              pointer-events: none !important;
+            }
             #__ct_root_layer__ {
               position: absolute !important;
               top: 0 !important;
@@ -374,7 +378,7 @@ enum ComicScannerScript {
               opacity: 0 !important;
               pointer-events: none !important;
             }
-            /* KHÓA CHẶT KHUNG Ô THOẠI: overflow: hidden + tách biên tuyệt đối -> KHÔNG BAO GIỜ ĐÈ CHỒNG LÊN Ô KHÁC! */
+            /* KHÓA CHẶT KHUNG Ô THOẠI + XUYÊN CẢM ỨNG 100%: Bấm vào nút/link nằm dưới ô dịch ăn ngay lập tức! */
             .__ct_bubble__ {
               position: absolute !important;
               box-sizing: border-box !important;
@@ -387,8 +391,7 @@ enum ComicScannerScript {
               padding: 1px 2.5px !important;
               border-radius: 5px !important;
               box-shadow: 0 0.5px 2px rgba(0,0,0,0.14) !important;
-              pointer-events: auto !important;
-              cursor: pointer !important;
+              pointer-events: none !important;
               user-select: none !important;
               -webkit-user-select: none !important;
               overflow: hidden !important;
@@ -397,13 +400,14 @@ enum ComicScannerScript {
               transition: opacity 0.15s ease !important;
             }
             .__ct_bubble__.ct-peek {
-              opacity: 0.05 !important;
+              opacity: 0.06 !important;
             }
             .__ct_bubble_txt__ {
               display: block !important;
               width: 100% !important;
               text-align: center !important;
               line-height: 1.10 !important;
+              pointer-events: none !important;
               word-break: break-word !important;
               overflow-wrap: anywhere !important;
             }
@@ -1583,14 +1587,8 @@ enum ComicScannerScript {
           errBadge.className = "__ct_spinner_badge__";
           errBadge.style.background = "rgba(185, 28, 28, 0.88)";
           errBadge.textContent = payload.engineUsed === "Lỗi tải ảnh"
-            ? "Mạng yếu chưa tải được ảnh (chạm thử lại)"
-            : "Chưa tải gói Offline / Lỗi mạng (chạm thử lại)";
-          errBadge.style.pointerEvents = "auto";
-          errBadge.onclick = (ev) => {
-            ev.stopPropagation();
-            rec.autoHealTries = 0;
-            enqueueImage(img, true);
-          };
+            ? "Mạng yếu chưa tải được ảnh (bấm Dịch lại)"
+            : "Chưa tải gói Offline / Lỗi mạng (bấm Dịch lại)";
           rec.layerEl.appendChild(errBadge);
           reportStats();
           pumpQueue();
@@ -1617,12 +1615,6 @@ enum ComicScannerScript {
           span.className = "__ct_bubble_txt__";
           span.textContent = b.translatedText;
           el.appendChild(span);
-
-          el.addEventListener("click", function(ev) {
-            ev.stopPropagation();
-            ev.preventDefault();
-            el.classList.toggle("ct-peek");
-          }, { passive: false });
 
           frag.appendChild(el);
         }
@@ -2032,9 +2024,70 @@ enum ComicScannerScript {
         }, 420);
       }
 
-      window.addEventListener("touchstart", () => {
+      // Xuyên cảm ứng 100% (mọi cú chạm/bấm nút đều ăn thẳng vào web bên dưới),
+      // đồng thời hỗ trợ giữ ngón tay 0.45s trên tranh thuần (passive 100%, không chặn bất kỳ nút/link nào) để soi tạm chữ gốc!
+      let holdPeekTimer = null;
+      let holdStartX = 0;
+      let holdStartY = 0;
+      let activePeekBubbles = [];
+
+      function clearHoldPeek() {
+        if (holdPeekTimer) {
+          clearTimeout(holdPeekTimer);
+          holdPeekTimer = null;
+        }
+        if (activePeekBubbles.length > 0) {
+          for (const bEl of activePeekBubbles) {
+            if (bEl && bEl.classList) bEl.classList.remove("ct-peek");
+          }
+          activePeekBubbles = [];
+        }
+      }
+
+      window.addEventListener("touchstart", (ev) => {
         state.userTouchedSinceLoad = true;
+        clearHoldPeek();
+        if (!state.overlaysVisible || !ev.touches || ev.touches.length !== 1) return;
+        const t = ev.target;
+        if (t && t.closest && t.closest("a, button, input, select, textarea, label, summary, [role='button'], [role='link'], [onclick]")) {
+          return;
+        }
+        const touch = ev.touches[0];
+        holdStartX = touch.clientX;
+        holdStartY = touch.clientY;
+        holdPeekTimer = setTimeout(() => {
+          holdPeekTimer = null;
+          if (!state.rootLayer) return;
+          const matched = [];
+          state.rootLayer.querySelectorAll(".__ct_bubble__").forEach((bEl) => {
+            const r = bEl.getBoundingClientRect();
+            if (
+              r.width > 4 &&
+              r.height > 4 &&
+              holdStartX >= r.left - 6 &&
+              holdStartX <= r.right + 6 &&
+              holdStartY >= r.top - 6 &&
+              holdStartY <= r.bottom + 6
+            ) {
+              bEl.classList.add("ct-peek");
+              matched.push(bEl);
+            }
+          });
+          activePeekBubbles = matched;
+        }, 450);
       }, { passive: true });
+
+      window.addEventListener("touchmove", (ev) => {
+        if (!holdPeekTimer || !ev.touches || ev.touches.length !== 1) return;
+        const dx = ev.touches[0].clientX - holdStartX;
+        const dy = ev.touches[0].clientY - holdStartY;
+        if (dx * dx + dy * dy > 100) {
+          clearHoldPeek();
+        }
+      }, { passive: true });
+
+      window.addEventListener("touchend", clearHoldPeek, { passive: true });
+      window.addEventListener("touchcancel", clearHoldPeek, { passive: true });
 
       window.addEventListener("scroll", () => {
         scheduleSyncAllPositions();
