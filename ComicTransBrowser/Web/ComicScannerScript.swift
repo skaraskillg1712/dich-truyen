@@ -139,6 +139,7 @@ enum ComicScannerScript {
 
       const state = {
         autoTranslate: true,
+        webTranslate: true,
         tabActive: true,
         overlaysVisible: true,
         adBlock: true,
@@ -166,7 +167,15 @@ enum ComicScannerScript {
         scrollSaveTimer: null,
         userTouchedSinceLoad: false,
         restoringUntilTs: 0,
-        restoreTargetY: 0
+        restoreTargetY: 0,
+        webTextBatchSeq: 0,
+        webTextInflight: 0,
+        webTextCache: new Map(),
+        webPendingBatches: new Map(),
+        webTextTrackedNodes: new Set(),
+        webScanTimer: null,
+        origDocTitle: "",
+        lastAppliedDocTitleVi: ""
       };
 
       const AD_SNIPPETS = [
@@ -1575,8 +1584,297 @@ enum ComicScannerScript {
         if (added) {
           sweepVisualAds();
           scheduleSyncAllPositions();
+          if (state.webTranslate) scheduleWebTextScan(320);
         }
       });
+
+      // =========================================================================
+      // BỘ DỊCH CHỮ GIAO DIỆN WEB HTML (MENU, TÊN TRUYỆN, MÔ TẢ, NÚT BẤM, Ô TÌM KIẾM) SANG TIẾNG VIỆT
+      // - Ưu tiên dịch phần đang nhìn thấy trên màn hình trước (<0.2s), sau đó dịch tiếp khi cuộn.
+      // - Bật/Tắt 1 chạm: trả về nguyên văn chữ gốc tức thì không cần tải lại trang!
+      // =========================================================================
+
+      const WEB_TEXT_SKIP_TAGS = new Set([
+        "SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "SVG", "MATH", "TEXTAREA", "HEAD", "TITLE"
+      ]);
+
+      const VI_UNIQUE_REGEX = /[ăâđêôơưĂÂĐÊÔƠƯảấầẩẫậắằẳẵặẻẽếềểễệỉịỏốồổỗộớờởỡợủứừửữựỳỷỹỵẢẤẦẨẪẬẮẰẲẴẶẺẼẾỀỂỄỆỈỊỎỐỒỔỖỘỚỜỞỠỢỦỨỪỬỮỰỲỶỸỴ]/;
+      const CJK_REGEX = /[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+      const ANY_LETTER_OR_CJK_REGEX = /[a-zA-Z\u00C0-\u024F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+
+      function shouldTranslateWebString(trimmed) {
+        if (!trimmed || trimmed.length < 1 || trimmed.length > 900) return false;
+        if (/^(https?:\/\/|www\.|[a-z0-9._%+-]+@[a-z0-9.-]+)/i.test(trimmed)) return false;
+        if (!ANY_LETTER_OR_CJK_REGEX.test(trimmed)) return false;
+        if (/^[a-zA-Z]$/.test(trimmed)) return false;
+        // Nếu đã là Tiếng Việt sẵn rồi và không lẫn chữ Trung/Hàn/Nhật thì giữ nguyên
+        if (!CJK_REGEX.test(trimmed) && VI_UNIQUE_REGEX.test(trimmed)) return false;
+        return true;
+      }
+
+      function reportWebTextStats() {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+          window.webkit.messageHandlers.comicTrans.postMessage({
+            type: "webTextStats",
+            translating: state.webTextInflight > 0,
+            count: state.webTextTrackedNodes.size
+          });
+        }
+      }
+
+      function applyViToTargetItem(target, viCore) {
+        if (!target || !viCore) return;
+        if (target.kind === "text") {
+          const node = target.node;
+          if (!node || !node.parentNode) return;
+          const fullVi = (node.__ctLeadWS || "") + viCore + (node.__ctTrailWS || "");
+          node.__ctLastAppliedVi = fullVi;
+          if (node.nodeValue !== fullVi) {
+            node.nodeValue = fullVi;
+          }
+          state.webTextTrackedNodes.add(node);
+        } else if (target.kind === "placeholder") {
+          const el = target.node;
+          if (!el) return;
+          el.__ctLastPlaceholderVi = viCore;
+          el.setAttribute("placeholder", viCore);
+          state.webTextTrackedNodes.add(el);
+        } else if (target.kind === "input_val") {
+          const el = target.node;
+          if (!el) return;
+          el.__ctLastInputValVi = viCore;
+          el.value = viCore;
+          state.webTextTrackedNodes.add(el);
+        } else if (target.kind === "doc_title") {
+          state.lastAppliedDocTitleVi = viCore;
+          document.title = viCore;
+          scheduleReportPageState();
+        }
+      }
+
+      function restoreOriginalWebTexts() {
+        if (state.webScanTimer) {
+          clearTimeout(state.webScanTimer);
+          state.webScanTimer = null;
+        }
+        state.webPendingBatches.clear();
+        state.webTextInflight = 0;
+
+        state.webTextTrackedNodes.forEach((item) => {
+          if (!item) return;
+          if (item.nodeType === 3) {
+            if (typeof item.__ctOrigRaw === "string") {
+              item.nodeValue = item.__ctOrigRaw;
+            }
+            item.__ctLastAppliedVi = null;
+          } else if (item.nodeType === 1) {
+            if (typeof item.__ctOrigPlaceholder === "string") {
+              item.setAttribute("placeholder", item.__ctOrigPlaceholder);
+              item.__ctLastPlaceholderVi = null;
+            }
+            if (typeof item.__ctOrigInputVal === "string") {
+              item.value = item.__ctOrigInputVal;
+              item.__ctLastInputValVi = null;
+            }
+          }
+        });
+
+        if (state.origDocTitle && document.title === state.lastAppliedDocTitleVi) {
+          document.title = state.origDocTitle;
+          state.lastAppliedDocTitleVi = "";
+          scheduleReportPageState();
+        }
+        reportWebTextStats();
+      }
+
+      function scheduleWebTextScan(delayMs) {
+        if (!state.webTranslate || (!state.tabActive && !state.autoPilotActive)) return;
+        if (state.webScanTimer) return;
+        state.webScanTimer = setTimeout(() => {
+          state.webScanTimer = null;
+          scanAndTranslateWebDOM();
+        }, typeof delayMs === "number" ? delayMs : 260);
+      }
+
+      function scanAndTranslateWebDOM() {
+        if (!state.webTranslate || !document.body) return;
+        if (state.webTextInflight >= 2) {
+          scheduleWebTextScan(450);
+          return;
+        }
+
+        const viewH = Math.max(window.innerHeight || 0, screen.height || 780);
+        const viewportMap = new Map();
+        const offscreenMap = new Map();
+
+        function registerTarget(coreText, targetObj, isNearViewport) {
+          const cached = state.webTextCache.get(coreText);
+          if (cached) {
+            applyViToTargetItem(targetObj, cached);
+            return;
+          }
+          // Tránh gửi trùng câu đang nằm trong các lô đang dịch
+          for (const pending of state.webPendingBatches.values()) {
+            const idx = pending.strings.indexOf(coreText);
+            if (idx !== -1) {
+              pending.targetsByIndex[idx].push(targetObj);
+              return;
+            }
+          }
+          const bucket = isNearViewport ? viewportMap : offscreenMap;
+          const otherBucket = isNearViewport ? offscreenMap : viewportMap;
+          if (otherBucket.has(coreText)) {
+            if (isNearViewport) {
+              const moved = otherBucket.get(coreText);
+              otherBucket.delete(coreText);
+              moved.push(targetObj);
+              viewportMap.set(coreText, moved);
+            } else {
+              otherBucket.get(coreText).push(targetObj);
+            }
+            return;
+          }
+          if (!bucket.has(coreText)) {
+            bucket.set(coreText, [targetObj]);
+          } else {
+            bucket.get(coreText).push(targetObj);
+          }
+        }
+
+        // 1. Dịch tiêu đề trang (document.title) để thanh Đa Tab cũng hiển thị tên truyện Tiếng Việt!
+        const curTitle = (document.title || "").trim();
+        if (curTitle && curTitle !== state.lastAppliedDocTitleVi && shouldTranslateWebString(curTitle)) {
+          state.origDocTitle = curTitle;
+          registerTarget(curTitle, { kind: "doc_title" }, true);
+        }
+
+        // 2. Quét toàn bộ Text Node trên trang
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let tNode;
+        while ((tNode = walker.nextNode())) {
+          const parent = tNode.parentElement;
+          if (!parent || WEB_TEXT_SKIP_TAGS.has(parent.tagName) || parent.isContentEditable) continue;
+          if (parent.closest("#__ct_root_layer__, #__ct_zap_banner__, .__ct_ad_hidden__, script, style, noscript, code, pre, svg, textarea")) {
+            continue;
+          }
+
+          const raw = tNode.nodeValue || "";
+          if (tNode.__ctLastAppliedVi && raw === tNode.__ctLastAppliedVi) continue;
+
+          const m = raw.match(/^(\s*)([\s\S]*?)(\s*)$/);
+          if (!m) continue;
+          const leadWS = m[1] || "";
+          const core = (m[2] || "").replace(/\s+/g, " ").trim();
+          const trailWS = m[3] || "";
+          if (!shouldTranslateWebString(core)) continue;
+
+          tNode.__ctOrigRaw = raw;
+          tNode.__ctLeadWS = leadWS;
+          tNode.__ctTrailWS = trailWS;
+          tNode.__ctOrigCore = core;
+
+          // Lưu chữ gốc lên nút/thẻ <a> để Chế độ 2 (Tự bấm sang trang) vẫn nhận diện được nút "下一话 / Next" sau khi đã dịch sang Tiếng Việt!
+          if (core.length <= 28 && (parent.tagName === "A" || parent.tagName === "BUTTON" || parent.closest("a, button"))) {
+            const btnEl = (parent.tagName === "A" || parent.tagName === "BUTTON") ? parent : parent.closest("a, button");
+            if (btnEl && btnEl.dataset && !btnEl.dataset.ctOrigText) {
+              btnEl.dataset.ctOrigText = core;
+            }
+          }
+
+          const r = parent.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0 && parent.tagName !== "OPTION") continue;
+          const inView = (r.bottom >= -180 && r.top <= viewH + 650);
+          registerTarget(core, { kind: "text", node: tNode }, inView);
+        }
+
+        // 3. Quét ô tìm kiếm (placeholder) & nút input
+        document.querySelectorAll("input[placeholder], input[type='button'][value], input[type='submit'][value]").forEach((inp) => {
+          if (inp.closest("#__ct_root_layer__, #__ct_zap_banner__, .__ct_ad_hidden__")) return;
+          const r = inp.getBoundingClientRect();
+          const inView = (r.bottom >= -150 && r.top <= viewH + 500);
+
+          const ph = (inp.getAttribute("placeholder") || "").trim();
+          if (ph && ph !== inp.__ctLastPlaceholderVi && shouldTranslateWebString(ph)) {
+            inp.__ctOrigPlaceholder = ph;
+            registerTarget(ph, { kind: "placeholder", node: inp }, inView);
+          }
+
+          if ((inp.type === "button" || inp.type === "submit") && inp.value) {
+            const val = inp.value.trim();
+            if (val && val !== inp.__ctLastInputValVi && shouldTranslateWebString(val)) {
+              inp.__ctOrigInputVal = val;
+              registerTarget(val, { kind: "input_val", node: inp }, inView);
+            }
+          }
+        });
+
+        const orderedEntries = Array.from(viewportMap.entries()).concat(Array.from(offscreenMap.entries()));
+        if (orderedEntries.length === 0) {
+          reportWebTextStats();
+          return;
+        }
+
+        const batchSize = 32;
+        let offset = 0;
+        while (state.webTextInflight < 2 && offset < orderedEntries.length) {
+          const slice = orderedEntries.slice(offset, offset + batchSize);
+          offset += batchSize;
+          const batchId = "wt_" + (++state.webTextBatchSeq);
+          const strings = slice.map((e) => e[0]);
+          const targetsByIndex = slice.map((e) => e[1]);
+
+          state.webPendingBatches.set(batchId, { strings, targetsByIndex });
+          state.webTextInflight++;
+          reportWebTextStats();
+
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.comicTrans) {
+            window.webkit.messageHandlers.comicTrans.postMessage({
+              type: "translateWebTexts",
+              batchId: batchId,
+              texts: strings
+            });
+          }
+        }
+
+        if (offset < orderedEntries.length) {
+          scheduleWebTextScan(550);
+        }
+      }
+
+      function applyWebTextTranslationResult(payload) {
+        state.webTextInflight = Math.max(0, state.webTextInflight - 1);
+        if (!payload || !payload.batchId) {
+          reportWebTextStats();
+          return;
+        }
+        const batch = state.webPendingBatches.get(payload.batchId);
+        state.webPendingBatches.delete(payload.batchId);
+        if (!batch) {
+          reportWebTextStats();
+          return;
+        }
+
+        const translations = Array.isArray(payload.translations) ? payload.translations : [];
+        for (let i = 0; i < batch.strings.length; i++) {
+          const src = batch.strings[i];
+          const vi = (translations[i] || "").trim();
+          if (!vi) continue;
+          if (state.webTextCache.size > 3000) state.webTextCache.clear();
+          state.webTextCache.set(src, vi);
+
+          if (state.webTranslate) {
+            const targets = batch.targetsByIndex[i] || [];
+            for (const t of targets) {
+              applyViToTargetItem(t, vi);
+            }
+          }
+        }
+
+        reportWebTextStats();
+        if (state.webTranslate) {
+          scheduleWebTextScan(300);
+        }
+      }
 
       function scheduleReportPageState() {
         if (state.scrollSaveTimer) clearTimeout(state.scrollSaveTimer);
@@ -1603,6 +1901,7 @@ enum ComicScannerScript {
       window.addEventListener("scroll", () => {
         scheduleSyncAllPositions();
         scheduleReportPageState();
+        if (state.webTranslate) scheduleWebTextScan(300);
         // Nếu có ảnh dài dùng chế độ chụp trực tiếp khung màn hình (chống Hotlink/Canvas) vừa cuộn lộ phần dưới -> chụp dịch nối tiếp luôn!
         if (state.autoTranslate) {
           const viewH = window.innerHeight || 780;
@@ -1632,6 +1931,7 @@ enum ComicScannerScript {
       function boot() {
         ensureStylesAndRoot();
         scanDOMForImages();
+        if (state.webTranslate) scheduleWebTextScan(180);
         mo.observe(document.documentElement, {
           childList: true,
           subtree: true,
@@ -1643,6 +1943,9 @@ enum ComicScannerScript {
           if (state.adBlock) sweepVisualAds();
           if (state.autoTranslate && window.__ComicTrans) {
             window.__ComicTrans.translateVisibleNow();
+          }
+          if (state.webTranslate) {
+            scheduleWebTextScan(200);
           }
         }, 1500);
       }
@@ -1657,10 +1960,26 @@ enum ComicScannerScript {
         applyTranslation: function(payload) {
           renderTranslatedBubbles(payload);
         },
+        applyWebTextTranslation: function(payload) {
+          applyWebTextTranslationResult(payload);
+        },
+        translateWebNow: function() {
+          state.webTranslate = true;
+          scanAndTranslateWebDOM();
+        },
         setConfig: function(cfg) {
           if (typeof cfg.autoTranslate === "boolean") {
             state.autoTranslate = cfg.autoTranslate;
             if (state.autoTranslate) this.translateVisibleNow();
+          }
+          if (typeof cfg.webTranslate === "boolean") {
+            const changed = (state.webTranslate !== cfg.webTranslate);
+            state.webTranslate = cfg.webTranslate;
+            if (state.webTranslate) {
+              scheduleWebTextScan(60);
+            } else if (changed) {
+              restoreOriginalWebTexts();
+            }
           }
           if (typeof cfg.overlaysVisible === "boolean") {
             state.overlaysVisible = cfg.overlaysVisible;
@@ -1734,6 +2053,9 @@ enum ComicScannerScript {
           scheduleSyncAllPositions();
           if (state.autoTranslate) {
             this.translateVisibleNow();
+          }
+          if (state.webTranslate) {
+            scheduleWebTextScan(120);
           }
         },
         onTabDeactivated: function() {
@@ -1872,12 +2194,14 @@ enum ComicScannerScript {
               el.getAttribute("title") || ""
             ].join(" ");
             const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+            const origTxt = (el.dataset && el.dataset.ctOrigText) ? el.dataset.ctOrigText.trim() : "";
 
-            if (prevExcludeRegex.test(txt) || prevExcludeRegex.test(attrSig)) continue;
+            if (prevExcludeRegex.test(txt) || (origTxt && prevExcludeRegex.test(origTxt)) || prevExcludeRegex.test(attrSig)) continue;
 
             const matchedNext =
               rel === "next" ||
               (txt.length > 0 && txt.length <= 26 && nextTextRegex.test(txt)) ||
+              (origTxt.length > 0 && origTxt.length <= 26 && nextTextRegex.test(origTxt)) ||
               nextAttrRegex.test(attrSig);
 
             if (!matchedNext) continue;

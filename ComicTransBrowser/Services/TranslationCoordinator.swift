@@ -306,7 +306,7 @@ final class TranslationCoordinator: ObservableObject {
             }
         }
 
-        if textCache.count > 2500 {
+        if textCache.count > 4500 {
             textCache.removeAll()
         }
 
@@ -319,6 +319,68 @@ final class TranslationCoordinator: ObservableObject {
         }
 
         return (results, engineLabel)
+    }
+
+    // MARK: - Dịch chữ giao diện HTML trên trang Web (hỗ trợ trộn lẫn cả Tiếng Anh + Trung + Hàn + Nhật trên cùng 1 trang!)
+
+    func translateMixedWebTexts(
+        _ texts: [String],
+        engineMode: TranslationEngineMode
+    ) async -> [String] {
+        guard !texts.isEmpty else { return [] }
+
+        var output = texts
+        var buckets: [ComicSourceLanguage: [Int]] = [:]
+
+        for (idx, raw) in texts.enumerated() {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.needsActualTranslation(clean) else { continue }
+            let bucketLang = Self.detectSingleStringLanguage(clean)
+            buckets[bucketLang, default: []].append(idx)
+        }
+
+        let orderedLangs: [ComicSourceLanguage] = [
+            .chineseSimplified, .korean, .japanese, .english, .auto
+        ]
+
+        for lang in orderedLangs {
+            guard let indices = buckets[lang], !indices.isEmpty else { continue }
+            let subTexts = indices.map { texts[$0] }
+            if let (translated, _) = try? await translateBatch(
+                texts: subTexts,
+                sourceLanguage: lang == .chineseSimplified ? .auto : lang,
+                engineMode: engineMode
+            ) {
+                for (offset, origIdx) in indices.enumerated() where offset < translated.count {
+                    let piece = translated[offset].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !piece.isEmpty {
+                        output[origIdx] = piece
+                    }
+                }
+            }
+        }
+
+        return output
+    }
+
+    private static func detectSingleStringLanguage(_ text: String) -> ComicSourceLanguage {
+        var hangul = 0
+        var kana = 0
+        var han = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) {
+                hangul += 1
+            } else if (0x3040...0x30FF).contains(v) {
+                kana += 1
+            } else if (0x3400...0x9FFF).contains(v) {
+                han += 1
+            }
+        }
+        if hangul > 0 && hangul >= kana { return .korean }
+        if kana > 0 { return .japanese }
+        if han > 0 { return .chineseSimplified }
+        return .english
     }
 
     private func isPackInstalledOffline(forSourceCode code: String) -> Bool {

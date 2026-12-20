@@ -32,6 +32,8 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     @Published var translatedCount: Int = 0
     @Published var translatedBubblesCount: Int = 0
     @Published var pendingCount: Int = 0
+    @Published var isTranslatingWebText: Bool = false
+    @Published var translatedWebTextNodesCount: Int = 0
     @Published var blockedAdsCount: Int = 0
     @Published var zapAdMode: Bool = false
     @Published var lastEngineLabel: String = "Offline"
@@ -515,6 +517,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
     func syncJSConfig() {
         guard let wv = webView else { return }
         let autoOn = settingsStore?.autoTranslateOnScroll ?? true
+        let webTransOn = settingsStore?.translateWebTextEnabled ?? true
         let adBlockOn = settingsStore?.adBlockEnabled ?? true
         let scale = settingsStore?.fontScale ?? 0.95
         let maxPx = settingsStore?.maxFontPx ?? 15.0
@@ -524,6 +527,7 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         let js = """
         window.__ComicTrans && window.__ComicTrans.setConfig({
           autoTranslate: \(autoOn ? "true" : "false"),
+          webTranslate: \(webTransOn ? "true" : "false"),
           overlaysVisible: \(overlaysVisible ? "true" : "false"),
           adBlock: \(adBlockOn ? "true" : "false"),
           zapMode: \(zapAdMode ? "true" : "false"),
@@ -533,6 +537,14 @@ final class BrowserViewModel: NSObject, ObservableObject, Identifiable {
         });
         """
         wv.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func triggerWebTextTranslateNow() {
+        syncJSConfig()
+        webView?.evaluateJavaScript(
+            "window.__ComicTrans && window.__ComicTrans.translateWebNow();",
+            completionHandler: nil
+        )
     }
 
     func toggleOverlays() {
@@ -951,6 +963,8 @@ extension BrowserViewModel: WKNavigationDelegate, WKUIDelegate {
         translatedCount = 0
         translatedBubblesCount = 0
         pendingCount = 0
+        isTranslatingWebText = false
+        translatedWebTextNodesCount = 0
         zapAdMode = false
     }
 
@@ -1191,6 +1205,34 @@ extension BrowserViewModel: WKScriptMessageHandler {
                 Task { @MainActor [weak self] in
                     await self?.saveCurrentChapterToOfflineLibrary(isAutoTriggered: true)
                 }
+            }
+            return
+
+        case "webTextStats":
+            isTranslatingWebText = (body["translating"] as? Bool) ?? false
+            translatedWebTextNodesCount = (body["count"] as? Int) ?? 0
+            return
+
+        case "translateWebTexts":
+            guard let batchId = body["batchId"] as? String,
+                  let texts = body["texts"] as? [String],
+                  !texts.isEmpty,
+                  let coordinator = translationCoordinator else {
+                return
+            }
+            let targetFrame = message.frameInfo
+            let engineMode = settingsStore?.engineMode ?? .appleOfflineFirst
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let translatedList = await coordinator.translateMixedWebTexts(
+                    texts,
+                    engineMode: engineMode
+                )
+                self.sendWebTextPayloadToWeb(
+                    batchId: batchId,
+                    translations: translatedList,
+                    frameInfo: targetFrame
+                )
             }
             return
 
@@ -1468,6 +1510,24 @@ extension BrowserViewModel: WKScriptMessageHandler {
             return
         }
         let js = "window.__ComicTrans && window.__ComicTrans.applyTranslation(\(jsonString));"
+        if let frame = frameInfo {
+            wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
+        } else {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func sendWebTextPayloadToWeb(batchId: String, translations: [String], frameInfo: WKFrameInfo?) {
+        guard let wv = webView else { return }
+        let payloadObj: [String: Any] = [
+            "batchId": batchId,
+            "translations": translations
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadObj),
+              let jsonString = String(data: jsonData, encoding: .utf8) else {
+            return
+        }
+        let js = "window.__ComicTrans && window.__ComicTrans.applyWebTextTranslation(\(jsonString));"
         if let frame = frameInfo {
             wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
         } else {

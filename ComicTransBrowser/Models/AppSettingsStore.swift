@@ -92,6 +92,11 @@ final class AppSettingsStore: ObservableObject {
         didSet { objectWillChange.send() }
     }
 
+    /// Bật / Tắt Dịch toàn bộ chữ HTML trên trang web (menu, tiêu đề, mô tả truyện, nút bấm...) sang Tiếng Việt
+    @AppStorage("ct_translate_web_text") var translateWebTextEnabled: Bool = true {
+        didSet { objectWillChange.send() }
+    }
+
     /// Nút Bật / Tắt Tự động lưu chương ngay khi dịch xong
     @AppStorage("ct_auto_save_chapter") var autoSaveTranslatedChapter: Bool = false {
         didSet { objectWillChange.send() }

@@ -90,6 +90,9 @@ private struct ActiveTabBrowserContentView: View {
         .onChange(of: settings.autoTranslateOnScroll) { _ in
             tabManager.syncAllJSConfigs()
         }
+        .onChange(of: settings.translateWebTextEnabled) { _ in
+            tabManager.syncAllJSConfigs()
+        }
         .onChange(of: settings.fontScale) { _ in
             tabManager.syncAllJSConfigs()
         }
@@ -652,8 +655,8 @@ private struct ActiveTabBrowserContentView: View {
                 }
             }
 
-            // HÀNG 2: Ngôn ngữ, Dịch ngay/Dịch lại, Font chữ Aa, Khiên chặn QC, Ẩn/Hiện chữ & Lưu ngay
-            HStack(spacing: 8) {
+            // HÀNG 2: Ngôn ngữ, Dịch Ảnh, Dịch Chữ Web (🌐 Web), Dịch lại, Font chữ Aa, Khiên chặn QC, Ẩn/Hiện chữ & Lưu ngay
+            HStack(spacing: 5) {
                 Menu {
                     Picker("Ngôn ngữ truyện", selection: Binding(
                         get: { settings.sourceLanguage },
@@ -667,13 +670,14 @@ private struct ActiveTabBrowserContentView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2) {
                         Text("\(settings.sourceLanguage.shortBadge)→VI")
-                            .font(.caption.weight(.bold))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 8.5, weight: .bold))
                     }
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 6)
                     .background(Color.accentColor.opacity(0.14))
                     .foregroundColor(.accentColor)
@@ -683,19 +687,20 @@ private struct ActiveTabBrowserContentView: View {
                 Button {
                     viewModel.translateVisibleNow()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         if viewModel.pendingCount > 0 || translationCoordinator.activeJobsCount > 0 {
                             ProgressView()
-                                .scaleEffect(0.68)
+                                .scaleEffect(0.65)
                         } else {
                             Image(systemName: "sparkles")
                                 .font(.caption2.weight(.bold))
                         }
                         Text(statusButtonTitle)
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(Color.accentColor)
                     .foregroundColor(.white)
@@ -705,7 +710,55 @@ private struct ActiveTabBrowserContentView: View {
                     Button {
                         viewModel.retranslateEntirePage()
                     } label: {
-                        Label("Quét & Dịch lại toàn trang", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Quét & Dịch lại toàn bộ ảnh truyện", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+
+                // Nút Bật / Tắt Dịch toàn bộ chữ HTML trên Web (menu, tên truyện, mô tả, nút bấm) sang Tiếng Việt
+                Button {
+                    settings.translateWebTextEnabled.toggle()
+                    tabManager.syncAllJSConfigs()
+                    viewModel.showToast(
+                        settings.translateWebTextEnabled
+                            ? "🌐 Đã BẬT Dịch Chữ Web: Menu, tiêu đề, mô tả & nút bấm trên web sẽ tự dịch sang Tiếng Việt!"
+                            : "Đã TẮT Dịch Chữ Web (trả giao diện web về chữ gốc)."
+                    )
+                } label: {
+                    HStack(spacing: 3) {
+                        if settings.translateWebTextEnabled && viewModel.isTranslatingWebText {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.62)
+                        } else {
+                            Image(systemName: "globe")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        Text(settings.translateWebTextEnabled ? "Web:VI" : "Web")
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(settings.translateWebTextEnabled ? Color.teal : Color(.secondarySystemBackground))
+                    .foregroundColor(settings.translateWebTextEnabled ? .white : .secondary)
+                    .clipShape(Capsule())
+                }
+                .contextMenu {
+                    Button {
+                        settings.translateWebTextEnabled = true
+                        viewModel.triggerWebTextTranslateNow()
+                    } label: {
+                        Label("Quét & Dịch lại chữ giao diện Web ngay", systemImage: "globe")
+                    }
+
+                    Button {
+                        settings.translateWebTextEnabled.toggle()
+                        tabManager.syncAllJSConfigs()
+                    } label: {
+                        Label(
+                            settings.translateWebTextEnabled ? "Tắt Dịch chữ Web (xem chữ gốc)" : "Bật Dịch chữ Web sang Tiếng Việt",
+                            systemImage: settings.translateWebTextEnabled ? "eye.slash" : "checkmark.circle"
+                        )
                     }
                 }
 
@@ -715,8 +768,8 @@ private struct ActiveTabBrowserContentView: View {
                     viewModel.retranslateEntirePage()
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .frame(width: 31, height: 31)
+                        .font(.system(size: 13, weight: .bold))
+                        .frame(width: 29, height: 29)
                         .background(Color(.secondarySystemBackground))
                         .foregroundColor(.primary)
                         .clipShape(Circle())
@@ -726,8 +779,8 @@ private struct ActiveTabBrowserContentView: View {
                     showFontSheet = true
                 } label: {
                     Image(systemName: "textformat.size")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .frame(width: 31, height: 31)
+                        .font(.system(size: 13, weight: .bold))
+                        .frame(width: 29, height: 29)
                         .background(Color(.secondarySystemBackground))
                         .foregroundColor(.primary)
                         .clipShape(Circle())
@@ -759,8 +812,8 @@ private struct ActiveTabBrowserContentView: View {
                     }
                 } label: {
                     Image(systemName: viewModel.zapAdMode ? "hand.tap.fill" : (settings.adBlockEnabled ? "shield.fill" : "shield.slash"))
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 31, height: 31)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .frame(width: 29, height: 29)
                         .background(
                             viewModel.zapAdMode
                                 ? Color.red.opacity(0.2)
@@ -778,8 +831,8 @@ private struct ActiveTabBrowserContentView: View {
                     viewModel.toggleOverlays()
                 } label: {
                     Image(systemName: viewModel.overlaysVisible ? "eye.fill" : "eye.slash")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 31, height: 31)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .frame(width: 29, height: 29)
                         .background(Color(.secondarySystemBackground))
                         .foregroundColor(viewModel.overlaysVisible ? .primary : .secondary)
                         .clipShape(Circle())
@@ -816,8 +869,8 @@ private struct ActiveTabBrowserContentView: View {
                     }
                 } label: {
                     Image(systemName: "arrow.down.to.line.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 31, height: 31)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .frame(width: 29, height: 29)
                         .background(Color(.secondarySystemBackground))
                         .foregroundColor(.accentColor)
                         .clipShape(Circle())

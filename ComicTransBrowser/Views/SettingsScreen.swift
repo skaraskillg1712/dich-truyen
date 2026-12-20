@@ -82,7 +82,15 @@ struct SettingsScreen: View {
                 }
 
                 Section {
-                    Toggle("Tự động dịch đón đầu khi cuộn trang", isOn: $settings.autoTranslateOnScroll)
+                    Toggle("Tự động dịch ảnh truyện khi cuộn trang", isOn: $settings.autoTranslateOnScroll)
+
+                    Toggle("Tự động dịch chữ giao diện Web (Anh/Trung/Hàn/Nhật → Việt)", isOn: Binding(
+                        get: { settings.translateWebTextEnabled },
+                        set: { newVal in
+                            settings.translateWebTextEnabled = newVal
+                            tabManager.syncAllJSConfigs()
+                        }
+                    ))
 
                     Toggle("Tự động lưu chương vào Kho Offline khi dịch xong", isOn: $settings.autoSaveTranslatedChapter)
 
